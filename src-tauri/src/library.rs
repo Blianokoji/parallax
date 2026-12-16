@@ -1,0 +1,156 @@
+//! Wallpaper library: Wallhaven search and local files.
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Image,
+    Video,
+    Scene,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub id: String,
+    pub kind: Kind,
+    pub title: String,
+    /// Remote thumbnail URL, local path, or scene id.
+    pub thumb: String,
+    /// Remote full-size URL, local path, or scene id.
+    pub src: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct WhResponse {
+    data: Vec<WhItem>,
+    meta: Option<WhMeta>,
+}
+#[derive(Deserialize)]
+struct WhMeta {
+    last_page: u32,
+}
+#[derive(Deserialize)]
+struct WhItem {
+    id: String,
+    dimension_x: u32,
+    dimension_y: u32,
+    path: String,
+    thumbs: WhThumbs,
+    #[serde(default)]
+    category: String,
+}
+#[derive(Deserialize)]
+struct WhThumbs {
+    large: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub items: Vec<Item>,
+    pub last_page: u32,
+}
+
+pub fn parse_wallhaven(json: &str) -> Result<Page, String> {
+    let r: WhResponse = serde_json::from_str(json).map_err(|e| format!("Unexpected Wallhaven response: {e}"))?;
+    Ok(Page {
+        last_page: r.meta.map_or(1, |m| m.last_page),
+        items: r
+            .data
+            .into_iter()
+            .map(|w| Item {
+                title: if w.category.is_empty() { format!("Wallhaven {}", w.id) } else { format!("{} · {}", capitalize(&w.category), w.id) },
+                id: format!("wh-{}", w.id),
+                kind: Kind::Image,
+                thumb: w.thumbs.large,
+                src: w.path,
+                width: w.dimension_x,
+                height: w.dimension_y,
+                origin: "wallhaven".into(),
+                score: None,
+            })
+            .collect(),
+    })
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+pub fn wallhaven_url(query: &str, ratio: Option<&str>, page: u32) -> String {
+    let mut u = url::Url::parse("https://wallhaven.cc/api/v1/search").expect("static url");
+    {
+        let mut q = u.query_pairs_mut();
+        q.append_pair("purity", "100").append_pair("categories", "110").append_pair("page", &page.max(1).to_string());
+        let query = query.trim();
+        if query.is_empty() {
+            q.append_pair("sorting", "toplist").append_pair("topRange", "1y");
+        } else {
+            q.append_pair("q", query).append_pair("sorting", "relevance");
+        }
+        if let Some(r) = ratio {
+            q.append_pair("ratios", r);
+        }
+    }
+    u.into()
+}
+
+/// Only allow downloads from Wallhaven's full-image host.
+pub fn is_allowed_remote(src: &str) -> bool {
+    url::Url::parse(src).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("w.wallhaven.cc"))
+}
+
+pub fn kind_for_path(path: &std::path::Path) -> Option<Kind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "bmp" | "webp" | "gif" => Some(Kind::Image),
+        "mp4" | "webm" | "mov" | "m4v" => Some(Kind::Video),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = r#"{"data":[{"id":"21j5om","category":"general","dimension_x":1080,"dimension_y":1920,
+      "path":"https://w.wallhaven.cc/full/21/wallhaven-21j5om.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/21/21j5om.jpg"}}],
+      "meta":{"current_page":1,"last_page":40}}"#;
+
+    #[test]
+    fn parses_fixture() {
+        let p = parse_wallhaven(FIXTURE).unwrap();
+        assert_eq!(p.last_page, 40);
+        assert_eq!(p.items[0].id, "wh-21j5om");
+        assert_eq!((p.items[0].width, p.items[0].height), (1080, 1920));
+        assert_eq!(p.items[0].title, "General · 21j5om");
+    }
+
+    #[test]
+    fn builds_query() {
+        let u = wallhaven_url("  ", Some("9x16"), 2);
+        assert!(u.contains("sorting=toplist") && u.contains("ratios=9x16") && u.contains("page=2"));
+        assert!(wallhaven_url("night city", None, 1).contains("q=night+city"));
+    }
+
+    #[test]
+    fn remote_allowlist() {
+        assert!(is_allowed_remote("https://w.wallhaven.cc/full/21/x.jpg"));
+        assert!(!is_allowed_remote("https://evil.example/x.jpg"));
+        assert!(!is_allowed_remote("http://w.wallhaven.cc/x.jpg"));
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(kind_for_path("a/B.MP4".as_ref()), Some(Kind::Video));
+        assert_eq!(kind_for_path("a/b.jpeg".as_ref()), Some(Kind::Image));
+        assert_eq!(kind_for_path("a/b.txt".as_ref()), None);
+    }
+}

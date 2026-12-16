@@ -1,11 +1,96 @@
-//! OWNER: Sol. Stub until ticket 04 lands.
-use super::Rect;
+//! Windows: IDesktopWallpaper for static images, WorkerW re-parenting for live windows.
+use super::{best_match, Rect};
 use std::path::Path;
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::MapWindowPoints;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DWPOS_FILL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, GetWindowLongPtrW, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+    SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
+};
 
-pub fn set_static_wallpaper(_rect: Rect, _path: &Path) -> Result<(), String> {
-    Err("not implemented".into())
+pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
+    let abs = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // canonicalize adds a \\?\ prefix the shell doesn't accept.
+    let abs = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    unsafe {
+        // S_FALSE / RPC_E_CHANGED_MODE are fine: COM is usable either way.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| format!("IDesktopWallpaper unavailable: {e}"))?;
+        let count = dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        let mut rects = Vec::new();
+        for i in 0..count {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let owned = id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id.0 as _));
+            let Ok(r) = dw.GetMonitorRECT(&HSTRING::from(owned.as_str())) else { continue };
+            ids.push(owned);
+            rects.push(Rect { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 });
+        }
+        let idx = best_match(&rect, &rects).ok_or("No matching display found for this screen.")?;
+        dw.SetWallpaper(&HSTRING::from(ids[idx].as_str()), &HSTRING::from(abs.as_str())).map_err(|e| format!("Setting wallpaper failed: {e}"))?;
+        dw.SetPosition(DWPOS_FILL).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
-pub fn pin_behind_icons(_window: &tauri::WebviewWindow, _rect: Rect) -> Result<(), String> {
-    Err("not implemented".into())
+unsafe extern "system" fn find_defview_host(top: HWND, out: LPARAM) -> BOOL {
+    if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
+        *(out.0 as *mut HWND) = top;
+        return BOOL(0);
+    }
+    BOOL(1)
 }
+
+/// The window that live wallpapers should be children of.
+fn desktop_layer() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
+        // Ask Explorer to spawn the WorkerW layer between wallpaper and icons.
+        for (wp, lp) in [(0xD, 0x1), (0, 0)] {
+            let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(wp), LPARAM(lp), SMTO_NORMAL, 1000, None);
+        }
+        // Win11 24H2+: WorkerW is a child of Progman.
+        if let Ok(worker) = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null()) {
+            return Some(worker);
+        }
+        // Older layout: the top-level WorkerW following the one hosting SHELLDLL_DefView.
+        let mut host = HWND::default();
+        let _ = EnumWindows(Some(find_defview_host), LPARAM(&mut host as *mut HWND as isize));
+        if !host.is_invalid() {
+            if let Ok(worker) = FindWindowExW(None, Some(host), w!("WorkerW"), PCWSTR::null()) {
+                return Some(worker);
+            }
+        }
+        Some(progman)
+    }
+}
+
+pub fn pin_behind_icons(window: &tauri::WebviewWindow, rect: Rect) -> Result<(), String> {
+    let hwnd = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
+    let parent = desktop_layer().ok_or("Explorer's desktop window (Progman) was not found.")?;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let style = (style & !(WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0)) | WS_CHILD.0 | WS_VISIBLE.0;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ((ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize);
+        SetParent(hwnd, Some(parent)).map_err(|e| format!("SetParent failed: {e}"))?;
+        // Screen (virtual-desktop) coordinates -> parent client coordinates.
+        let mut pt = [POINT { x: rect.x, y: rect.y }];
+        MapWindowPoints(None, Some(parent), &mut pt);
+        // Keep below SHELLDLL_DefView when hosted directly in Progman (HWND_BOTTOM).
+        SetWindowPos(hwnd, Some(HWND(1 as _)), pt[0].x, pt[0].y, rect.width as i32, rect.height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED)
+            .map_err(|e| format!("SetWindowPos failed: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn desktop_ready() -> bool {
+    desktop_layer().is_some()
+}
+
