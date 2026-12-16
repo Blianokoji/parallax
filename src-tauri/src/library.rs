@@ -108,6 +108,11 @@ pub fn is_allowed_remote(src: &str) -> bool {
     url::Url::parse(src).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("w.wallhaven.cc"))
 }
 
+/// Ids become cache file names: ASCII alphanumerics, `-` and `_` only.
+pub fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn kind_for_path(path: &std::path::Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -146,6 +151,14 @@ mod tests {
         assert!(is_allowed_remote("https://w.wallhaven.cc/full/21/x.jpg"));
         assert!(!is_allowed_remote("https://evil.example/x.jpg"));
         assert!(!is_allowed_remote("http://w.wallhaven.cc/x.jpg"));
+    }
+
+    #[test]
+    fn safe_ids() {
+        assert!(is_safe_id("wh-21j5om"));
+        assert!(!is_safe_id(r"..\..\evil"));
+        assert!(!is_safe_id("C:/x"));
+        assert!(!is_safe_id(""));
     }
 
     #[test]

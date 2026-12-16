@@ -46,8 +46,17 @@ pub struct Store {
 }
 
 impl Store {
+    /// Missing file → defaults. Unparseable file → moved to `config.json.bak`
+    /// (never silently overwritten) and defaults are used.
     pub fn load(path: PathBuf) -> Self {
-        let data = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let data = match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                eprintln!("config unreadable ({e}); backing up to config.json.bak");
+                let _ = std::fs::rename(&path, path.with_extension("json.bak"));
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
         Self { path, data }
     }
 

@@ -443,7 +443,7 @@ async function search(page: number) {
   } finally {
     if (seq === searchSeq) {
       state.loading = false;
-      renderGrid();
+      if (state.tab === "wallhaven") renderGrid();
     }
   }
 }
@@ -451,7 +451,8 @@ async function search(page: number) {
 async function loadLocal() {
   const m = selectedMonitor();
   if (!m) return;
-  state.local = await api.local(m.width, m.height);
+  const items = await api.local(m.width, m.height);
+  if (state.selected === m.id) state.local = items; // scores are per display
 }
 
 async function refreshLibrary() {
@@ -492,13 +493,16 @@ async function applyItem(item: Item) {
   try {
     await api.apply(m.id, item, item.kind === "scene" ? "cover" : state.fit);
     state.assignments = await api.assignments();
-    state.preview = null;
-    setStatus("ok", `${item.kind === "image" ? "Wallpaper" : "Live wallpaper"} applied to ${displayName(m)}.`);
-    drawing.classList.remove("just-applied");
-    void drawing.offsetWidth;
-    drawing.classList.add("just-applied");
+    // The user may have selected another display while this was downloading.
+    if (state.selected === m.id) {
+      state.preview = null;
+      setStatus("ok", `${item.kind === "image" ? "Wallpaper" : "Live wallpaper"} applied to ${displayName(m)}.`);
+      drawing.classList.remove("just-applied");
+      void drawing.offsetWidth;
+      drawing.classList.add("just-applied");
+    }
   } catch (e) {
-    setStatus("err", errorText(e));
+    if (state.selected === m.id) setStatus("err", errorText(e));
   } finally {
     state.busy = false;
     renderMap();
@@ -543,6 +547,8 @@ async function loadMonitors(initial = false) {
 document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
   b.addEventListener("click", () => {
     state.tab = b.dataset.tab as Tab;
+    searchSeq++; // drop any in-flight Wallhaven response
+    state.loading = false;
     renderLibraryChrome();
     renderGrid();
     refreshLibrary();

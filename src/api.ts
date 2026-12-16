@@ -1,6 +1,5 @@
 // Typed bridge to the Rust commands in src-tauri/src/lib.rs.
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import { mockApi } from "./mock";
 
 export type Kind = "image" | "video" | "scene";
@@ -55,18 +54,8 @@ const real = {
   desktopReady: () => invoke<boolean>("desktop_status"),
   apply: (monitorId: string, item: Item, fit: Fit) => invoke<void>("apply", { monitorId, item, fit }),
   clear: (monitorId: string) => invoke<void>("clear", { monitorId }),
-  async importFiles(): Promise<Item[]> {
-    const picked = await open({
-      multiple: true,
-      title: "Import wallpapers",
-      filters: [
-        { name: "Images and videos", extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif", "mp4", "webm", "mov", "m4v"] },
-      ],
-    });
-    if (!picked) return [];
-    const paths = Array.isArray(picked) ? picked : [picked];
-    return invoke<Item[]>("add_local", { entries: paths.map((path) => ({ path })) });
-  },
+  // The file picker runs in Rust so the webview can never name arbitrary paths.
+  importFiles: () => invoke<Item[]>("import_files"),
 };
 
 export const api: typeof real = inTauri ? real : mockApi;

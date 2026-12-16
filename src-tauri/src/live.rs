@@ -3,15 +3,21 @@ use crate::config::Fit;
 use crate::desktop::{self, Rect};
 use crate::library::{Item, Kind};
 use crate::monitors::Monitor;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+
+/// monitor id -> window label. Each window gets a fresh label because
+/// `destroy()` is asynchronous: reusing a label could race the old window.
+#[derive(Default)]
+pub struct LiveWindows {
+    labels: Mutex<HashMap<String, String>>,
+    seq: AtomicU64,
+}
 
 pub fn rect_of(m: &Monitor) -> Rect {
     Rect { x: m.x, y: m.y, width: m.width, height: m.height }
-}
-
-pub fn label_for(monitor_id: &str) -> String {
-    let slug: String = monitor_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    format!("live-{slug}")
 }
 
 /// encodeURIComponent equivalent.
@@ -44,7 +50,8 @@ pub fn live_query(item: &Item, fit: Fit) -> Result<String, String> {
 }
 
 pub fn close(app: &AppHandle, monitor_id: &str) {
-    if let Some(w) = app.get_webview_window(&label_for(monitor_id)) {
+    let label = app.state::<LiveWindows>().labels.lock().unwrap_or_else(|p| p.into_inner()).remove(monitor_id);
+    if let Some(w) = label.and_then(|l| app.get_webview_window(&l)) {
         let _ = w.destroy();
     }
 }
@@ -54,8 +61,8 @@ pub fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(),
         return Err(format!("“{}” was moved or deleted.", item.title));
     }
     let query = live_query(item, fit)?;
-    close(app, &mon.id);
-    let label = label_for(&mon.id);
+    let registry = app.state::<LiveWindows>();
+    let label = format!("live-{}", registry.seq.fetch_add(1, Ordering::Relaxed));
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("live.html?{query}").into()))
         .title("Parallax live wallpaper")
         .decorations(false)
@@ -71,34 +78,29 @@ pub fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(),
     let _ = window.set_size(PhysicalSize::new(rect.width, rect.height));
     let (tx, rx) = std::sync::mpsc::channel();
     let w = window.clone();
-    app.run_on_main_thread(move || {
-        let _ = tx.send(desktop::pin_behind_icons(&w, rect));
-    })
-    .map_err(|e| e.to_string())?;
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(())) => {
-            let _ = window.show();
-            Ok(())
-        }
-        Ok(Err(e)) => {
-            let _ = window.destroy();
-            Err(format!("Couldn't place the live wallpaper behind desktop icons: {e}"))
-        }
-        Err(_) => {
-            let _ = window.destroy();
-            Err("Timed out placing the live wallpaper.".into())
-        }
+    let pinned = app
+        .run_on_main_thread(move || {
+            let _ = tx.send(desktop::pin_behind_icons(&w, rect));
+        })
+        .map_err(|e| e.to_string())
+        .and_then(|()| match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(r) => r.map_err(|e| format!("Couldn't place the live wallpaper behind desktop icons: {e}")),
+            Err(_) => Err("Timed out placing the live wallpaper.".into()),
+        });
+    if let Err(e) = pinned {
+        let _ = window.destroy();
+        return Err(e);
     }
+    let _ = window.show();
+    // Only now replace the previous wallpaper, so a failure leaves it running.
+    close(app, &mon.id);
+    registry.labels.lock().unwrap_or_else(|p| p.into_inner()).insert(mon.id.clone(), label);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn labels_are_safe() {
-        assert_eq!(label_for(r"\\.\DISPLAY1@-1080,0"), "live-----DISPLAY1--1080-0");
-    }
 
     #[test]
     fn encodes_like_js() {

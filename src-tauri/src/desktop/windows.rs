@@ -4,7 +4,7 @@ use std::path::Path;
 use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DWPOS_FILL};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetWindowLongPtrW, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
@@ -12,13 +12,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME, WS_VISIBLE,
 };
 
+/// Balances a successful CoInitializeEx (S_OK or S_FALSE) on this thread.
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// canonicalize() returns verbatim paths the shell doesn't accept.
+fn shell_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
+}
+
 pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
-    let abs = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // canonicalize adds a \\?\ prefix the shell doesn't accept.
-    let abs = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let abs = shell_path(&std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?);
     unsafe {
-        // S_FALSE / RPC_E_CHANGED_MODE are fine: COM is usable either way.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // RPC_E_CHANGED_MODE (already MTA) still leaves COM usable; only balance our own init.
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| format!("IDesktopWallpaper unavailable: {e}"))?;
         let count = dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())?;
         let mut ids = Vec::new();
@@ -94,3 +112,16 @@ pub fn desktop_ready() -> bool {
     desktop_layer().is_some()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::shell_path;
+    use std::path::Path;
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        assert_eq!(shell_path(Path::new(r"\\?\C:\w\a.jpg")), r"C:\w\a.jpg");
+        assert_eq!(shell_path(Path::new(r"\\?\UNC\srv\share\a.jpg")), r"\\srv\share\a.jpg");
+        assert_eq!(shell_path(Path::new(r"C:\a.jpg")), r"C:\a.jpg");
+    }
+}

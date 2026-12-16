@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "parallax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "imagesize",
  "reqwest 0.12.28",

@@ -85,7 +85,7 @@ pub fn describe(index: usize, name: Option<&str>, x: i32, y: i32, width: u32, he
 pub fn list(app: &tauri::AppHandle) -> Result<Vec<Monitor>, String> {
     let primary = app.primary_monitor().map_err(|e| e.to_string())?;
     let monitors = app.available_monitors().map_err(|e| e.to_string())?;
-    Ok(monitors
+    let mut list: Vec<Monitor> = monitors
         .iter()
         .enumerate()
         .map(|(i, m)| {
@@ -94,7 +94,20 @@ pub fn list(app: &tauri::AppHandle) -> Result<Vec<Monitor>, String> {
             let is_primary = primary.as_ref().is_some_and(|pm| pm.position() == p && pm.size() == s);
             describe(i, m.name().map(String::as_str), p.x, p.y, s.width, s.height, m.scale_factor(), is_primary)
         })
-        .collect())
+        .collect();
+    stabilize_ids(&mut list);
+    Ok(list)
+}
+
+/// Prefer the OS display name as id so assignments survive rearranging
+/// displays; keep the position suffix only when names collide.
+pub fn stabilize_ids(list: &mut [Monitor]) {
+    let names: Vec<String> = list.iter().map(|m| m.name.clone()).collect();
+    for m in list.iter_mut() {
+        if names.iter().filter(|n| **n == m.name).count() == 1 {
+            m.id = m.name.clone();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +131,13 @@ mod tests {
         assert_eq!(m.name, "Display 2");
         assert_eq!(m.id, "Display 2@-1080,0");
         assert_eq!(orientation(1000, 1000), Orientation::Square);
+    }
+
+    #[test]
+    fn ids_are_position_independent_unless_names_collide() {
+        let mut l = vec![describe(0, Some("A"), 0, 0, 10, 10, 1.0, true), describe(1, Some("B"), 10, 0, 10, 10, 1.0, false), describe(2, Some("B"), 20, 0, 10, 10, 1.0, false)];
+        stabilize_ids(&mut l);
+        assert_eq!(l[0].id, "A");
+        assert_eq!(l[1].id, "B@10,0");
     }
 }

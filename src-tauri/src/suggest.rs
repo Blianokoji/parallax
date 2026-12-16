@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn low_res_is_penalised_but_bounded() {
         let s = score(960, 540, 3840, 2160);
-        assert!(s < 1.0 && s >= 0.6);
+        assert!((0.6..1.0).contains(&s));
     }
 
     #[test]
