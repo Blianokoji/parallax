@@ -753,6 +753,9 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
       if (!contextLost && !gl.isContextLost()) {
         if (vao) gl.deleteVertexArray(vao);
         if (program) gl.deleteProgram(program);
+        // Release the context now: the UI re-renders with fresh canvases, and
+        // waiting for GC exhausts WebView2's ~16-context limit.
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
       }
       vao = null;
       program = null;

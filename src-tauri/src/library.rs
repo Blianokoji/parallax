@@ -47,7 +47,8 @@ struct WhItem {
 }
 #[derive(Deserialize)]
 struct WhThumbs {
-    large: String,
+    /// Aspect-preserving thumbnail ("large" is a fixed 3:2 crop).
+    original: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +69,7 @@ pub fn parse_wallhaven(json: &str) -> Result<Page, String> {
                 title: if w.category.is_empty() { format!("Wallhaven {}", w.id) } else { format!("{} · {}", capitalize(&w.category), w.id) },
                 id: format!("wh-{}", w.id),
                 kind: Kind::Image,
-                thumb: w.thumbs.large,
+                thumb: w.thumbs.original,
                 src: w.path,
                 width: w.dimension_x,
                 height: w.dimension_y,
@@ -121,7 +122,7 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = r#"{"data":[{"id":"21j5om","category":"general","dimension_x":1080,"dimension_y":1920,
-      "path":"https://w.wallhaven.cc/full/21/wallhaven-21j5om.jpg","thumbs":{"large":"https://th.wallhaven.cc/lg/21/21j5om.jpg"}}],
+      "path":"https://w.wallhaven.cc/full/21/wallhaven-21j5om.jpg","thumbs":{"original":"https://th.wallhaven.cc/orig/21/21j5om.jpg"}}],
       "meta":{"current_page":1,"last_page":40}}"#;
 
     #[test]
