@@ -1,6 +1,6 @@
 [package]
 name = "parallax"
-version = "0.1.1"
+version = "0.2.0"
 description = "Multi-monitor static and live wallpaper engine"
 edition = "2021"
 license = "MIT"
