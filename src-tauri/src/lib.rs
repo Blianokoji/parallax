@@ -3,21 +3,24 @@ mod desktop;
 mod library;
 mod live;
 mod logging;
+mod media;
 mod monitors;
 mod suggest;
 
 use config::{Assignment, Fit, Store};
 use library::{Item, Kind, Page, Source};
+use media::Media;
 use tokio::io::AsyncWriteExt;
 use monitors::Monitor;
 use tauri_plugin_dialog::DialogExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 struct AppState {
@@ -136,7 +139,7 @@ fn get_local(state: State<'_, AppState>, width: u32, height: u32) -> Vec<Item> {
 /// Opens the native file picker in Rust so only paths the user picked are
 /// ever added to the asset scope (the webview can't name arbitrary files).
 #[tauri::command]
-async fn import_files(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<Item>> {
+async fn import_files(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>) -> CmdResult<Vec<Item>> {
     let picked = app
         .dialog()
         .file()
@@ -144,35 +147,122 @@ async fn import_files(app: AppHandle, state: State<'_, AppState>) -> CmdResult<V
         .add_filter("Images and videos", &["jpg", "jpeg", "png", "webp", "bmp", "gif", "mp4", "webm", "mov", "m4v"])
         .blocking_pick_files()
         .unwrap_or_default();
-    let mut added = Vec::new();
+    let known: Vec<String> = lock(&state).data.local.iter().map(|i| i.src.clone()).collect();
+    let thumbs = thumb_dir(&app)?;
+    // Reading headers and running ffmpeg is blocking work: keep it off the async workers.
+    let probed = tauri::async_runtime::spawn_blocking(move || {
+        picked
+            .into_iter()
+            .filter_map(|fp| {
+                let path = fp.into_path().ok()?;
+                let kind = library::kind_for_path(&path)?;
+                if !path.is_file() || known.iter().any(|k| Path::new(k) == path) {
+                    return None;
+                }
+                let ((width, height), poster) = match kind {
+                    Kind::Image => (imagesize::size(&path).map(|s| (s.width as u32, s.height as u32)).unwrap_or((0, 0)), None),
+                    _ => library::probe_video(&path, &thumbs),
+                };
+                Some((path, kind, width, height, poster))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut added: Vec<Item> = Vec::new();
     let mut store = lock(&state);
-    let mut next = store.data.local.iter().filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
-    for fp in picked {
-        let Ok(path) = fp.into_path() else { continue };
-        let Some(kind) = library::kind_for_path(&path) else { continue };
+    for (path, kind, width, height, poster) in probed {
         let src = path.to_string_lossy().into_owned();
-        if !path.is_file() || store.data.local.iter().any(|i| i.src == src) {
+        if store.data.local.iter().any(|i| i.src == src) {
             continue;
         }
-        let (width, height) = match kind {
-            Kind::Image => imagesize::size(&path).map(|s| (s.width as u32, s.height as u32)).unwrap_or((0, 0)),
-            _ => (0, 0),
-        };
         let _ = app.asset_protocol_scope().allow_file(&path);
         let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
-        added.push(Item { id: format!("local-{next}"), kind, title, thumb: src.clone(), src, width, height, origin: "local".into(), score: None });
-        next += 1;
+        let thumb = poster.map_or_else(|| src.clone(), |p| p.to_string_lossy().into_owned());
+        let id = format!("local-{}", store.take_local_id());
+        added.push(Item { id, kind, title, thumb, src, width, height, origin: "local".into(), score: None });
     }
     store.data.local.extend(added.iter().cloned());
+    sync_media(&media, &store);
     store.save()?;
     Ok(added)
 }
 
+fn thumb_dir(app: &AppHandle) -> CmdResult<PathBuf> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("thumbs"))
+}
+
+/// Rebuilds the media routes from the store, the only source of paths the loopback
+/// server may serve. Call after every change to the library or the assignments.
+fn sync_media(media: &Media, store: &Store) {
+    // Assigned items first so a library entry wins an id clash.
+    media.sync(store.data.assignments.values().map(|a| &a.item).chain(store.data.local.iter()));
+}
+
+/// Deletes a generated poster once nothing in the library or assignments references that poster path.
+fn drop_orphan_poster(app: &AppHandle, store: &Store, item: &Item) {
+    if item.thumb == item.src {
+        return;
+    }
+    let in_use = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.thumb == item.thumb);
+    // Only files inside our own cache dir are ours to delete.
+    if let (false, Ok(dir)) = (in_use, thumb_dir(app)) {
+        if Path::new(&item.thumb).starts_with(dir) {
+            let _ = std::fs::remove_file(&item.thumb);
+        }
+    }
+}
+
+/// Existing local videos imported before posters existed: probe them in the background.
+fn backfill_posters(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let todo: Vec<String> = lock(&state).data.local.iter().filter(|i| i.kind == Kind::Video && i.thumb == i.src).map(|i| i.src.clone()).collect();
+    let Ok(dir) = thumb_dir(app) else { return };
+    let mut changed = false;
+    for src in todo {
+        let path = PathBuf::from(&src);
+        if !path.is_file() {
+            continue;
+        }
+        let ((width, height), poster) = library::probe_video(&path, &dir);
+        if poster.is_none() && width == 0 {
+            continue; // no ffmpeg, or unreadable: keep the plain video fallback
+        }
+        let mut store = lock(&state);
+        let data = &mut store.data;
+        let assigned = data.assignments.values_mut().map(|a| &mut a.item);
+        for it in data.local.iter_mut().chain(assigned).filter(|i| i.kind == Kind::Video && i.src == src) {
+            if it.width == 0 {
+                (it.width, it.height) = (width, height);
+            }
+            if let Some(p) = &poster {
+                it.thumb = p.to_string_lossy().into_owned();
+            }
+        }
+        sync_media(&app.state::<Media>(), &store);
+        changed = store.save().is_ok() || changed;
+    }
+    if changed {
+        let _ = app.emit("library-updated", ());
+    }
+}
+
 #[tauri::command]
-fn remove_local(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+fn remove_local(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, id: String) -> CmdResult<()> {
     let mut store = lock(&state);
+    let removed = store.data.local.iter().find(|i| i.id == id).cloned();
     store.data.local.retain(|i| i.id != id);
+    if let Some(item) = removed {
+        drop_orphan_poster(&app, &store, &item);
+    }
+    sync_media(&media, &store);
     store.save()
+}
+
+#[tauri::command]
+fn get_media_base(media: State<'_, Media>) -> String {
+    media.base()
 }
 
 #[tauri::command]
@@ -232,19 +322,53 @@ fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
 
-/// Local items must be ones the user imported (or already assigned); the
-/// webview can't point the engine at arbitrary files.
-fn check_known_local(state: &AppState, item: &Item) -> CmdResult<()> {
-    match (item.origin.as_str(), item.kind) {
-        ("local", Kind::Image | Kind::Video) => {}
-        ("builtin", Kind::Scene)
-        | ("wallhaven" | "wikimedia" | "cma", Kind::Image)
-        | ("pixabay", Kind::Video) => return Ok(()),
-        _ => return Err("Invalid wallpaper source.".into()),
+/// Canonical built-in scene catalog.
+fn builtin_scene(id_or_src: &str) -> Option<(&'static str, &'static str)> {
+    match id_or_src {
+        "aurora" => Some(("aurora", "Aurora")),
+        "tides" => Some(("tides", "Tides")),
+        "nebula" => Some(("nebula", "Nebula")),
+        "dunes" => Some(("dunes", "Dunes")),
+        "grid" => Some(("grid", "Horizon Grid")),
+        _ => None,
     }
-    let store = lock(state);
-    let known = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.src == item.src);
-    if known { Ok(()) } else { Err("That file isn't in your library. Import it first.".into()) }
+}
+
+/// The record to act on for a webview-supplied item. Built-in scenes are resolved
+/// from the static catalog, allowlisted online sources are validated by `(origin, kind)`
+/// (and host-checked in `resolve_remote_media`), and everything else is looked up by
+/// id among backend-owned local library/assignment records.
+fn authoritative(store: &Store, item: &Item) -> CmdResult<Item> {
+    match (item.origin.as_str(), item.kind) {
+        ("builtin", Kind::Scene) => {
+            let (slug, name) = builtin_scene(&item.src).ok_or("Unknown built-in scene.")?;
+            return Ok(Item {
+                id: format!("scene-{slug}"),
+                kind: Kind::Scene,
+                title: name.into(),
+                thumb: slug.into(),
+                src: slug.into(),
+                width: 0,
+                height: 0,
+                origin: "builtin".into(),
+                score: None,
+            });
+        }
+        ("wallhaven" | "wikimedia" | "cma", Kind::Image) | ("pixabay", Kind::Video) => {
+            return Ok(item.clone());
+        }
+        (_, Kind::Scene) => return Err("Invalid wallpaper source.".into()),
+        _ => {}
+    }
+    let assigned = store.data.assignments.values().map(|a| &a.item);
+    store
+        .data
+        .local
+        .iter()
+        .chain(assigned)
+        .find(|i| i.id == item.id && i.origin == "local" && i.kind != Kind::Scene)
+        .cloned()
+        .ok_or_else(|| "That file isn't in your library. Import it first.".into())
 }
 
 async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
@@ -290,6 +414,7 @@ async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &It
     }
     if item.kind == Kind::Video {
         app.asset_protocol_scope().allow_file(&file).map_err(|e| e.to_string())?;
+        app.state::<Media>().register_cached(&item.id, file.clone());
     }
     Ok(file)
 }
@@ -313,15 +438,18 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 }
 
 #[tauri::command]
-async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
-    check_known_local(&state, &item)?;
+async fn apply(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
+    let item = authoritative(&lock(&state), &item)?;
     let resolved = resolve_media(&app, &state.http, &item).await?;
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
     apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
     let mut store = lock(&state);
-    store.data.assignments.insert(monitor_id, Assignment { item, fit });
+    if let Some(prev) = store.data.assignments.insert(monitor_id, Assignment { item, fit }) {
+        drop_orphan_poster(&app, &store, &prev.item);
+    }
+    sync_media(&media, &store);
     // Save the wallpaper before attempting optional OS login registration.
     store.save()?;
     if !store.data.autostart_initialized {
@@ -360,12 +488,16 @@ async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, 
 }
 
 #[tauri::command]
-async fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -> CmdResult<()> {
+async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, monitor_id: String) -> CmdResult<()> {
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     live::close(&app, &monitor_id);
     let mut store = lock(&state);
-    store.data.assignments.remove(&monitor_id);
+    let removed = store.data.assignments.remove(&monitor_id);
+    if let Some(a) = removed {
+        drop_orphan_poster(&app, &store, &a.item);
+    }
+    sync_media(&media, &store);
     store.save()
 }
 
@@ -450,12 +582,41 @@ async fn restore_wallpapers(app: &AppHandle) {
     }
 }
 
+/// Set while a task is building the main window; taps arriving meanwhile are dropped.
+static BUILDING_MAIN: AtomicBool = AtomicBool::new(false);
+
+/// Closing the main window destroys it (freeing the whole WebView2 process of UI
+/// memory); the tray and a second launch recreate it from `tauri.conf.json` on demand.
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        return;
     }
+    let Some(cfg) = app.config().app.windows.first().cloned() else { return };
+    // One builder at a time: rapid tray clicks or relaunches must not create duplicate "main" windows.
+    if BUILDING_MAIN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Off the event loop thread: building a window from it can deadlock on Windows.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // A build that finished while this task was queued already made the window.
+        match app.get_webview_window("main") {
+            Some(w) => {
+                let _ = w.set_focus();
+            }
+            None => match WebviewWindowBuilder::from_config(&app, &cfg).and_then(|b| b.visible(true).build()) {
+                Ok(w) => {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+                Err(e) => logging::log(&format!("recreate main window: {e}")),
+            },
+        }
+        BUILDING_MAIN.store(false, Ordering::Release);
+    });
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -514,9 +675,12 @@ pub fn run() {
                 }
             }
             let assigned = store.data.assignments.values().map(|a| &a.item);
-            for item in store.data.local.iter().chain(assigned).filter(|i| i.origin == "local") {
+            for item in store.data.local.iter().chain(assigned).filter(|i| i.kind != Kind::Scene && i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
             }
+            let media = Media::start()?;
+            sync_media(&media, &store);
+            app.manage(media);
             // Re-check every redirect hop against the host allowlist.
             let redirect = reqwest::redirect::Policy::custom(|attempt| {
                 let ok = library::is_allowed_redirect(attempt.url());
@@ -535,20 +699,101 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { restore_wallpapers(&handle).await });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || backfill_posters(&handle));
             Ok(())
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 live::on_destroyed(window.app_handle(), window.label());
             }
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+        })
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
+        .build(tauri::generate_context!())
+        .expect("error while building Parallax")
+        .run(|_app, event| {
+            // The last window closing (code `None`) must not quit: live wallpapers and
+            // the tray live on. Tray "Quit" calls `exit(0)`, which carries `Some(0)`.
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
                 }
             }
-        })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
-        .run(tauri::generate_context!())
-        .expect("error while running Parallax");
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, kind: Kind, src: &str, origin: &str) -> Item {
+        Item { id: id.into(), kind, title: "t".into(), thumb: src.into(), src: src.into(), width: 0, height: 0, origin: origin.into(), score: None }
+    }
+
+    fn store() -> Store {
+        let mut s = Store::load(std::env::temp_dir().join("parallax-lib-nonexistent").join("config.json"));
+        s.data.local.push(item("local-0", Kind::Video, "C:/v/real.mp4", "local"));
+        s.data.assignments.insert("D1".into(), Assignment { item: item("local-7", Kind::Video, "C:/v/assigned.mp4", "local"), fit: Fit::Cover });
+        s
+    }
+
+    #[test]
+    fn known_items_resolve_to_the_stored_record() {
+        let s = store();
+        // The caller's path and thumb are ignored in favor of the backend's.
+        let forged = item("local-0", Kind::Video, "C:/Windows/secret.mp4", "local");
+        assert_eq!(authoritative(&s, &forged).unwrap().src, "C:/v/real.mp4");
+        assert_eq!(authoritative(&s, &item("local-7", Kind::Video, "x", "local")).unwrap().src, "C:/v/assigned.mp4");
+    }
+
+    #[test]
+    fn forged_videos_scenes_and_local_files_are_rejected() {
+        let s = store();
+        // Forged origin must not skip validation.
+        for origin in ["wallhaven", "builtin", "anything"] {
+            assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/Windows/secret.mp4", origin)).is_err());
+            // A known id with a forged origin still yields only the stored record.
+            let known = authoritative(&s, &item("local-0", Kind::Video, "C:/Windows/secret.mp4", origin)).unwrap();
+            assert_eq!((known.src.as_str(), known.origin.as_str()), ("C:/v/real.mp4", "local"));
+        }
+        // Forged scene with local origin or unknown scene id must be rejected.
+        assert!(authoritative(&s, &item("evil", Kind::Scene, "C:/Windows/secret.txt", "local")).is_err());
+        assert!(authoritative(&s, &item("scene-evil", Kind::Scene, "not-a-scene", "builtin")).is_err());
+        // Unknown id with a known path is not enough, and a non-allowlisted image is a local file read.
+        assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/v/real.mp4", "local")).is_err());
+        assert!(authoritative(&s, &item("x", Kind::Image, "C:/Windows/secret.png", "builtin")).is_err());
+    }
+
+    #[test]
+    fn scenes_and_allowlisted_remote_items_pass_through() {
+        let s = store();
+        let sc = authoritative(&s, &item("scene-aurora", Kind::Scene, "aurora", "builtin")).unwrap();
+        assert_eq!((sc.id.as_str(), sc.src.as_str(), sc.origin.as_str()), ("scene-aurora", "aurora", "builtin"));
+        assert!(authoritative(&s, &item("abc123", Kind::Image, "https://w.wallhaven.cc/full/ab/x.jpg", "wallhaven")).is_ok());
+        assert!(authoritative(&s, &item("wmc-1", Kind::Image, "https://upload.wikimedia.org/a.jpg", "wikimedia")).is_ok());
+        assert!(authoritative(&s, &item("cma-1", Kind::Image, "https://openaccess-cdn.clevelandart.org/a.jpg", "cma")).is_ok());
+        assert!(authoritative(&s, &item("pxv-1", Kind::Video, "https://cdn.pixabay.com/a.mp4", "pixabay")).is_ok());
+    }
+
+    #[test]
+    fn media_routes_follow_library_and_assignments_and_ignore_scenes() {
+        let media = Media::start().unwrap();
+        let mut s = store();
+        s.data.assignments.insert("D2".into(), Assignment { item: item("evil-scene", Kind::Scene, "C:/Windows/secret.txt", "local"), fit: Fit::Cover });
+        sync_media(&media, &s);
+        assert_eq!(media.lookup("evil-scene"), None);
+        assert_eq!(media.lookup("local-0"), Some(PathBuf::from("C:/v/real.mp4")));
+        // An assigned item stays routable (and keeps its poster) after leaving the library.
+        s.data.assignments.get_mut("D1").unwrap().item.thumb = "C:/cache/thumbs/p.jpg".into();
+        s.data.local.clear();
+        sync_media(&media, &s);
+        assert_eq!(media.lookup("local-7"), Some(PathBuf::from("C:/v/assigned.mp4")));
+        assert_eq!(media.lookup("thumb-local-7"), Some(PathBuf::from("C:/cache/thumbs/p.jpg")));
+        assert_eq!(media.lookup("local-0"), None);
+        // Clearing the last assignment of an item no longer in the library drops both routes.
+        s.data.assignments.clear();
+        sync_media(&media, &s);
+        assert_eq!(media.lookup("local-7"), None);
+        assert_eq!(media.lookup("thumb-local-7"), None);
+    }
 }

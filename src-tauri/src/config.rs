@@ -44,6 +44,9 @@ pub struct Config {
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,
+    /// Never decreases: a removed item's id (and so its cacheable media URL) is not reused.
+    #[serde(default)]
+    pub next_local_id: u64,
 }
 
 impl std::fmt::Debug for Config {
@@ -95,6 +98,16 @@ impl Store {
             Err(_) => Config::default(),
         };
         Self { path, data }
+    }
+
+    /// Hands out the next `local-<n>` number. Ids still held by a library entry or an
+    /// assignment, and every id handed out before, are skipped.
+    pub fn take_local_id(&mut self) -> u64 {
+        let assigned = self.data.assignments.values().map(|a| &a.item);
+        let used = self.data.local.iter().chain(assigned).filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
+        let id = used.max(self.data.next_local_id);
+        self.data.next_local_id = id + 1;
+        id
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -170,5 +183,22 @@ mod tests {
         assert!(overwritten.data.assignments.is_empty());
         assert_eq!(again.data.assignments["D1"].fit, Fit::Contain);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_ids_are_never_reused() {
+        let mut s = Store::load(std::env::temp_dir().join("parallax-ids-nonexistent").join("config.json"));
+        let item = |n: u64| Item { id: format!("local-{n}"), kind: Kind::Video, title: "t".into(), thumb: "v".into(), src: "v".into(), width: 0, height: 0, origin: "local".into(), score: None };
+        let (a, b) = (s.take_local_id(), s.take_local_id());
+        assert_eq!((a, b), (0, 1));
+        s.data.local.extend([item(a), item(b)]);
+        s.data.local.retain(|i| i.id != "local-1"); // remove the highest id
+        assert_eq!(s.take_local_id(), 2);
+        // An assignment that outlived its library entry also holds its id.
+        s.data.assignments.insert("D1".into(), Assignment { item: item(9), fit: Fit::Cover });
+        assert_eq!(s.take_local_id(), 10);
+        // Old configs without the counter derive it from what they hold.
+        let legacy: Config = serde_json::from_str(r#"{"local":[]}"#).unwrap();
+        assert_eq!(legacy.next_local_id, 0);
     }
 }

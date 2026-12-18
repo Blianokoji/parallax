@@ -552,9 +552,106 @@ pub fn kind_for_path(path: &std::path::Path) -> Option<Kind> {
     }
 }
 
+/// `ffmpeg`/`ffprobe` without a console flash on Windows.
+fn quiet(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
+/// ffprobe `csv=s=x:p=0` output, e.g. `3840x2160`.
+fn parse_dims(out: &str) -> Option<(u32, u32)> {
+    let (w, h) = out.lines().next()?.trim().split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Blocking. Video size via ffprobe, plus a ≤640px JPEG poster frame cached in
+/// `thumb_dir`. Either part is `None`/`(0, 0)` when ffmpeg isn't installed or
+/// can't read the file; importing never fails because of it.
+pub fn probe_video(video: &std::path::Path, thumb_dir: &std::path::Path) -> ((u32, u32), Option<std::path::PathBuf>) {
+    let dims = quiet("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0"])
+        .arg(video)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_dims(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or((0, 0));
+    (dims, poster(video, thumb_dir))
+}
+
+fn poster(video: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(video).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (video, meta.len(), meta.modified().ok()).hash(&mut h);
+    std::fs::create_dir_all(dir).ok()?;
+    let hash = h.finish();
+    let out = dir.join(format!("{hash:016x}.jpg"));
+    if out.is_file() {
+        return Some(out);
+    }
+    // Each run renders to its own temp file and publishes it with an atomic rename, so
+    // concurrent import and backfill never see (or clobber) each other's half-written frame.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!("{hash:016x}.{}.{}.part.jpg", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    // Seek 1s in to skip fade-ins; clips shorter than that emit no frame, so retry from the start.
+    for seek in ["1", "0"] {
+        let status = quiet("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", seek, "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "4"])
+            .arg(&tmp)
+            .status();
+        let Ok(status) = status else {
+            let _ = std::fs::remove_file(&tmp);
+            return None; // ffmpeg missing
+        };
+        if status.success() && tmp.is_file() {
+            // Another run may have won the race; either result is a complete poster.
+            let published = std::fs::rename(&tmp, &out).is_ok();
+            let _ = std::fs::remove_file(&tmp); // no-op once renamed
+            return (published || out.is_file()).then_some(out);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_probe_output() {
+        assert_eq!(parse_dims("3840x2160\n"), Some((3840, 2160)));
+        assert_eq!(parse_dims("1920x1080\r\n"), Some((1920, 1080)));
+        assert_eq!(parse_dims("0x0"), None);
+        assert_eq!(parse_dims("N/A"), None);
+        assert_eq!(parse_dims(""), None);
+    }
+
+    /// Needs ffmpeg on PATH; silently passes without it (the app degrades the same way).
+    #[test]
+    fn probes_generated_clip() {
+        let dir = std::env::temp_dir().join(format!("parallax-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("t.mp4");
+        let made = quiet("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=1"]).arg(&clip).status().is_ok_and(|s| s.success());
+        if made {
+            let (dims, poster) = probe_video(&clip, &dir.join("thumbs"));
+            assert_eq!(dims, (1280, 720));
+            let p = poster.expect("poster");
+            assert_eq!(p.extension().and_then(|e| e.to_str()), Some("jpg"));
+            assert!(imagesize::size(&p).is_ok_and(|s| s.width == 640));
+            let leftovers = std::fs::read_dir(dir.join("thumbs")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".part.")).count();
+            assert_eq!(leftovers, 0);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     const FIXTURE: &str = r#"{"data":[{"id":"21j5om","category":"general","dimension_x":1080,"dimension_y":1920,
       "path":"https://w.wallhaven.cc/full/21/wallhaven-21j5om.jpg","thumbs":{"original":"https://th.wallhaven.cc/orig/21/21j5om.jpg"}}],
