@@ -163,12 +163,17 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
     check_known_local(&state, &item)?;
+    let resolved_image = if item.kind == Kind::Image {
+        Some(resolve_image(&app, &state.http, &item).await?)
+    } else {
+        None
+    };
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
     match item.kind {
         Kind::Image => {
-            let path = resolve_image(&app, &state.http, &item).await?;
+            let path = resolved_image.expect("resolved above");
             let rect = live::rect_of(&mon);
             tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
             live::close(&app, &monitor_id);

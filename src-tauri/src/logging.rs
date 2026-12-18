@@ -24,13 +24,13 @@ pub fn init(directory: PathBuf) {
 pub fn log(message: &str) {
     let Some(path) = LOG_PATH.get() else { return };
     let _guard = LOG_WRITE.lock().unwrap_or_else(|p| p.into_inner());
-    let truncate = fs::metadata(path).is_ok_and(|m| m.len() > 1024 * 1024);
+    if fs::metadata(path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let backup = path.with_extension("log.1");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(path, &backup);
+    }
     let mut options = OpenOptions::new();
-    options
-        .create(true)
-        .write(true)
-        .append(!truncate)
-        .truncate(truncate);
+    options.create(true).append(true);
     if let Ok(mut file) = options.open(path) {
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)

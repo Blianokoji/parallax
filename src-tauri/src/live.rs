@@ -157,6 +157,7 @@ fn watch_process(window: &tauri::WebviewWindow, monitor_id: String, item: Item, 
 
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
+    let opened_at = std::time::Instant::now();
     let result = window.with_webview(move |webview| {
         let mut recovering = false;
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -165,10 +166,11 @@ fn watch_process(window: &tauri::WebviewWindow, monitor_id: String, item: Item, 
                 let _ = unsafe { args.ProcessFailedKind(&mut kind) };
             }
             log(&format!("{label} WebView2 ProcessFailed (kind {})", kind.0));
-            if !recovering && attempt < MAX_RECOVERY_ATTEMPTS {
+            let effective_attempt = if opened_at.elapsed() >= Duration::from_secs(60) { 0 } else { attempt };
+            if !recovering && effective_attempt < MAX_RECOVERY_ATTEMPTS {
                 recovering = true;
                 tauri::async_runtime::spawn(recover(
-                    app.clone(), monitor_id.clone(), label.clone(), item.clone(), fit, attempt,
+                    app.clone(), monitor_id.clone(), label.clone(), item.clone(), fit, effective_attempt,
                 ));
             }
             Ok(())
