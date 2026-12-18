@@ -67,17 +67,35 @@ pub fn record_recent(recent: &mut Vec<RecentEntry>, mut entry: RecentEntry, cap:
     recent.truncate(cap);
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default)]
     pub autostart_initialized: bool,
+    #[serde(default)]
+    pub pixabay_api_key: Option<String>,
     #[serde(default)]
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,
     #[serde(default)]
     pub recent: Vec<RecentEntry>,
+    /// Never decreases: a removed item's id (and so its cacheable media URL) is not reused.
+    #[serde(default)]
+    pub next_local_id: u64,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("autostart_initialized", &self.autostart_initialized)
+            .field("pixabay_api_key", &self.pixabay_api_key.as_ref().map(|_| "<redacted>"))
+            .field("assignments", &self.assignments)
+            .field("local", &self.local)
+            .field("recent", &self.recent)
+            .field("next_local_id", &self.next_local_id)
+            .finish()
+    }
 }
 
 /// Keep an existing stable assignment when multiple keys describe one display.
@@ -118,6 +136,17 @@ impl Store {
             Err(_) => Config::default(),
         };
         Self { path, data }
+    }
+
+    /// Hands out the next `local-<n>` number. Ids still held by a library entry or an
+    /// assignment, and every id handed out before, are skipped.
+    pub fn take_local_id(&mut self) -> u64 {
+        let assigned = self.data.assignments.values().map(|a| &a.item);
+        let recent = self.data.recent.iter().map(|r| &r.item);
+        let used = self.data.local.iter().chain(assigned).chain(recent).filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
+        let id = used.max(self.data.next_local_id);
+        self.data.next_local_id = id + 1;
+        id
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -248,5 +277,22 @@ mod tests {
         assert!(overwritten.data.assignments.is_empty());
         assert_eq!(again.data.assignments["D1"].fit, Fit::Contain);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_ids_are_never_reused() {
+        let mut s = Store::load(std::env::temp_dir().join("parallax-ids-nonexistent").join("config.json"));
+        let item = |n: u64| Item { id: format!("local-{n}"), kind: Kind::Video, title: "t".into(), thumb: "v".into(), src: "v".into(), width: 0, height: 0, origin: "local".into(), score: None };
+        let (a, b) = (s.take_local_id(), s.take_local_id());
+        assert_eq!((a, b), (0, 1));
+        s.data.local.extend([item(a), item(b)]);
+        s.data.local.retain(|i| i.id != "local-1"); // remove the highest id
+        assert_eq!(s.take_local_id(), 2);
+        // An assignment that outlived its library entry also holds its id.
+        s.data.assignments.insert("D1".into(), Assignment { item: item(9), fit: Fit::Cover, applied_at: 0 });
+        assert_eq!(s.take_local_id(), 10);
+        // Old configs without the counter derive it from what they hold.
+        let legacy: Config = serde_json::from_str(r#"{"local":[]}"#).unwrap();
+        assert_eq!(legacy.next_local_id, 0);
     }
 }

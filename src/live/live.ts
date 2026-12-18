@@ -22,17 +22,58 @@ function mountVideo(src: string, fit: FitMode): () => void {
   video.playsInline = true;
   video.setAttribute("playsinline", "");
   video.preload = "auto";
+  video.disablePictureInPicture = true;
+  video.disableRemotePlayback = true;
   video.style.objectFit = fit;
+  // Own compositor layer: frames go straight to the GPU instead of repainting the page.
+  video.style.willChange = "transform";
+  video.style.transform = "translateZ(0)";
   video.src = src;
 
+  // Brief buffering or a dropped connection must never freeze the wallpaper:
+  // reload from the same position, backing off up to 30 s between attempts.
+  let failures = 0;
+  let timer: number | undefined;
+  let deferred = false; // a retry came due while hidden; run it when visible again
+  let resumeAt: number | undefined;
+  const reload = () => {
+    if (!video.error && video.readyState >= 3) return; // recovered by itself
+    resumeAt = video.currentTime;
+    failures++;
+    video.load();
+  };
+  // One listener for every reload, so repeated failures never stack callbacks.
+  const onMetadata = () => {
+    if (resumeAt === undefined) return;
+    video.currentTime = resumeAt;
+    resumeAt = undefined;
+    if (!document.hidden) void video.play().catch(() => {});
+  };
+  const recover = (delay: number) => {
+    if (timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      if (document.hidden) deferred = true;
+      else reload();
+    }, delay);
+  };
   const onError = () => {
-    console.error(`[parallax-live] failed to load video: ${src}`);
+    console.error(`[parallax-live] video error, retrying: ${src}`);
+    recover(Math.min(1000 * 2 ** failures, 30_000));
+  };
+  const onStalled = () => recover(3000);
+  const onPlaying = () => {
+    failures = 0;
   };
 
   const syncPlayback = () => {
     if (document.hidden) {
       video.pause();
     } else {
+      if (deferred) {
+        deferred = false;
+        reload();
+      }
       void video.play().catch((err) => {
         console.error("[parallax-live] video playback failed:", err);
       });
@@ -40,6 +81,9 @@ function mountVideo(src: string, fit: FitMode): () => void {
   };
 
   video.addEventListener("error", onError);
+  video.addEventListener("loadedmetadata", onMetadata);
+  video.addEventListener("stalled", onStalled);
+  video.addEventListener("playing", onPlaying);
   document.addEventListener("visibilitychange", syncPlayback);
   document.body.appendChild(video);
   syncPlayback();
@@ -47,6 +91,10 @@ function mountVideo(src: string, fit: FitMode): () => void {
   return () => {
     document.removeEventListener("visibilitychange", syncPlayback);
     video.removeEventListener("error", onError);
+    video.removeEventListener("loadedmetadata", onMetadata);
+    video.removeEventListener("stalled", onStalled);
+    video.removeEventListener("playing", onPlaying);
+    window.clearTimeout(timer);
     video.pause();
     video.removeAttribute("src");
     video.load();

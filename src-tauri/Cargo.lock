@@ -2402,6 +2402,7 @@ dependencies = [
 name = "parallax"
 version = "0.1.1"
 dependencies = [
+ "getrandom 0.3.4",
  "imagesize",
  "reqwest 0.12.28",
  "serde",
