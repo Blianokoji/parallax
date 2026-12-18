@@ -10,6 +10,10 @@ pub fn pin_behind_icons(_window: &tauri::WebviewWindow, _rect: Rect) -> Result<(
     Ok(())
 }
 
+pub fn is_pinned_valid(_window: &tauri::WebviewWindow) -> bool {
+    true
+}
+
 pub fn desktop_ready() -> bool {
     false
 }

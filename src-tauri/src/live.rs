@@ -6,12 +6,15 @@ use crate::monitors::Monitor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::oneshot;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
 /// monitor id -> window label. Each window gets a fresh label because
 /// `destroy()` is asynchronous: reusing a label could race the old window.
 #[derive(Default)]
 pub struct LiveWindows {
+    pub operations: tokio::sync::Mutex<()>,
     labels: Mutex<HashMap<String, String>>,
     seq: AtomicU64,
 }
@@ -56,7 +59,24 @@ pub fn close(app: &AppHandle, monitor_id: &str) {
     }
 }
 
-pub fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(), String> {
+pub fn on_destroyed(app: &AppHandle, label: &str) {
+    if let Some(registry) = app.try_state::<LiveWindows>() {
+        registry.labels.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, current| current != label);
+    }
+}
+
+/// The caller holds the operations lock through the assignment update.
+pub async fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(), String> {
+    open_window(app, mon, item, fit, 0).await
+}
+
+async fn open_window(
+    app: &AppHandle,
+    mon: &Monitor,
+    item: &Item,
+    fit: Fit,
+    #[cfg_attr(not(windows), allow(unused_variables))] attempt: u32,
+) -> Result<(), String> {
     if item.kind == Kind::Video && !std::path::Path::new(&item.src).is_file() {
         return Err(format!("“{}” was moved or deleted.", item.title));
     }
@@ -76,26 +96,121 @@ pub fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(),
     let rect = rect_of(mon);
     let _ = window.set_position(PhysicalPosition::new(rect.x, rect.y));
     let _ = window.set_size(PhysicalSize::new(rect.width, rect.height));
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, mut rx) = oneshot::channel();
     let w = window.clone();
-    let pinned = app
-        .run_on_main_thread(move || {
-            let _ = tx.send(desktop::pin_behind_icons(&w, rect));
-        })
-        .map_err(|e| e.to_string())
-        .and_then(|()| match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(r) => r.map_err(|e| format!("Couldn't place the live wallpaper behind desktop icons: {e}")),
-            Err(_) => Err("Timed out placing the live wallpaper.".into()),
+    let monitor_id = mon.id.clone();
+    let scheduled = app.run_on_main_thread(move || {
+        if tx.is_closed() {
+            return;
+        }
+        let pinned = desktop::pin_behind_icons(&w, rect).and_then(|()| {
+            if !desktop::is_pinned_valid(&w) {
+                return Err("The desktop layer changed during placement.".into());
+            }
+            #[cfg(not(windows))]
+            w.show().map_err(|e| e.to_string())?;
+            Ok(())
         });
-    if let Err(e) = pinned {
+        if let Err(error) = pinned {
+            let _ = tx.send(Err(format!("Couldn't place the live wallpaper behind desktop icons: {error}")));
+            return;
+        }
+
+        let app = w.app_handle();
+        let registry = app.state::<LiveWindows>();
+        let mut labels = registry.labels.lock().unwrap_or_else(|p| p.into_inner());
+        // A timed-out caller owns cleanup. Publish only if it still accepts the result.
+        if tx.send(Ok(())).is_err() {
+            return;
+        }
+        let old = labels.insert(monitor_id, w.label().to_owned());
+        drop(labels);
+        if let Some(old) = old.filter(|label| label != w.label()).and_then(|label| app.get_webview_window(&label)) {
+            let _ = old.destroy();
+        }
+    });
+    let pinned = match scheduled {
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(5), &mut rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Live wallpaper placement was cancelled.".into()),
+            Err(_) => {
+                rx.close();
+                rx.try_recv().unwrap_or_else(|_| Err("Timed out placing the live wallpaper.".into()))
+            }
+        },
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = pinned {
         let _ = window.destroy();
-        return Err(e);
+        return Err(error);
     }
-    let _ = window.show();
-    // Only now replace the previous wallpaper, so a failure leaves it running.
-    close(app, &mon.id);
-    registry.labels.lock().unwrap_or_else(|p| p.into_inner()).insert(mon.id.clone(), label);
+
+    #[cfg(windows)]
+    watch_process(&window, mon.id.clone(), item.clone(), fit, attempt);
     Ok(())
+}
+
+#[cfg(windows)]
+fn watch_process(window: &tauri::WebviewWindow, monitor_id: String, item: Item, fit: Fit, attempt: u32) {
+    use crate::logging::log;
+    use webview2_com::{Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND, ProcessFailedEventHandler};
+
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let opened_at = std::time::Instant::now();
+    let result = window.with_webview(move |webview| {
+        let mut recovering = false;
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
+            if let Some(args) = args {
+                let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+            }
+            log(&format!("{label} WebView2 ProcessFailed (kind {})", kind.0));
+            let effective_attempt = if opened_at.elapsed() >= Duration::from_secs(60) { 0 } else { attempt };
+            if !recovering && effective_attempt < MAX_RECOVERY_ATTEMPTS {
+                recovering = true;
+                tauri::async_runtime::spawn(recover(
+                    app.clone(), monitor_id.clone(), label.clone(), item.clone(), fit, effective_attempt,
+                ));
+            }
+            Ok(())
+        }));
+        // The webview owns the handler for its lifetime.
+        let mut token = 0;
+        let registered = unsafe {
+            webview.controller().CoreWebView2().and_then(|core| core.add_ProcessFailed(&handler, &mut token))
+        };
+        if let Err(error) = registered {
+            log(&format!("Could not register WebView2 ProcessFailed handler: {error}"));
+        }
+    });
+    if let Err(error) = result {
+        log(&format!("Could not access live webview for ProcessFailed handler: {error}"));
+    }
+}
+
+#[cfg(windows)]
+const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+
+#[cfg(windows)]
+async fn recover(app: AppHandle, monitor_id: String, label: String, item: Item, fit: Fit, attempt: u32) {
+    let registry = app.state::<LiveWindows>();
+    for retry in attempt..MAX_RECOVERY_ATTEMPTS {
+        tokio::time::sleep(Duration::from_millis(250 << retry)).await;
+        let _operation = registry.operations.lock().await;
+        let current = registry.labels.lock().unwrap_or_else(|p| p.into_inner()).get(&monitor_id) == Some(&label);
+        if !current {
+            return;
+        }
+        let result = match crate::find_monitor(&app, &monitor_id) {
+            Ok(mon) => open_window(&app, &mon, &item, fit, retry + 1).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => return,
+            Err(error) => crate::logging::log(&format!("{label} recovery attempt {} failed: {error}", retry + 1)),
+        }
+    }
 }
 
 #[cfg(test)]
