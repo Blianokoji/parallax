@@ -8,21 +8,25 @@ mod monitors;
 mod suggest;
 
 use config::{Assignment, Fit, Store};
-use library::{Item, Kind, Page};
+use library::{Item, Kind, Page, Source};
 use media::Media;
+use tokio::io::AsyncWriteExt;
 use monitors::Monitor;
 use tauri_plugin_dialog::DialogExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
+use std::time::{Duration, Instant};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 struct AppState {
     store: Mutex<Store>,
     http: reqwest::Client,
+    pixabay_searches: Mutex<BTreeMap<String, (Instant, Page)>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -45,21 +49,86 @@ fn get_monitors(app: AppHandle) -> CmdResult<Vec<Monitor>> {
 
 #[tauri::command]
 async fn search_wallhaven(state: State<'_, AppState>, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
-    let ratio = match_ratio.then(|| monitors::nearest_ratio(width, height).1);
-    let url = library::wallhaven_url(&query, ratio, page);
-    let resp = state
-        .http
-        .get(&url)
-        .send()
-        .await
-        .map_err(|_| "Couldn't reach Wallhaven. Check your connection and try again.".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Wallhaven returned {}. Try again in a moment.", resp.status()));
+    search_online(state, Source::Wallhaven, query, width, height, match_ratio, page).await
+}
+
+#[tauri::command]
+async fn search_online(state: State<'_, AppState>, source: Source, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
+    let key = if matches!(source, Source::Pixabay) {
+        lock(&state).data.pixabay_api_key.clone()
+    } else {
+        None
+    };
+    let url = source.url(&query, (width, height), match_ratio, page, key.as_deref())?;
+    let cached = if key.is_some() {
+        let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|_, (fetched, _)| fetched.elapsed() < Duration::from_secs(24 * 60 * 60));
+        cache.get(&url).map(|(_, results)| results.clone())
+    } else {
+        None
+    };
+    let mut results = match cached {
+        Some(results) => results,
+        None => {
+            let results = fetch_page(&state.http, source, &url).await?;
+            let store = lock(&state);
+            if key.is_some() && store.data.pixabay_api_key == key {
+                let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.len() >= 32 {
+                    if let Some(oldest) = cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
+                        cache.remove(&oldest);
+                    }
+                }
+                cache.insert(url, (Instant::now(), results.clone()));
+            }
+            results
+        }
+    };
+    if !matches!(source, Source::Wallhaven) {
+        results.items.retain(|item| library::is_allowed_remote(&item.src));
+        if match_ratio && width > 0 && height > 0 {
+            let ratio = f64::from(width) / f64::from(height);
+            results.items.retain(|item| {
+                if item.width == 0 || item.height == 0 {
+                    return false;
+                }
+                let item_ratio = f64::from(item.width) / f64::from(item.height);
+                (item_ratio / ratio).ln().abs() < 0.12
+            });
+        }
     }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let mut page = library::parse_wallhaven(&body)?;
-    page.items = with_scores(page.items, width, height);
-    Ok(page)
+    results.items = with_scores(results.items, width, height);
+    Ok(results)
+}
+
+async fn fetch_page(http: &reqwest::Client, source: Source, url: &str) -> CmdResult<Page> {
+    let name = source.name();
+    let resp = http.get(url).timeout(Duration::from_secs(30)).send().await
+        .map_err(|_| format!("Couldn't reach {name}. Check your connection and try again."))?;
+    if !resp.status().is_success() {
+        return Err(format!("{name} returned {}. Check your settings and try again.", resp.status()));
+    }
+    // Reqwest errors may contain the Pixabay API key in the request URL.
+    let body = resp.text().await.map_err(|_| format!("Couldn't read the response from {name}."))?;
+    source.parse(&body)
+}
+
+#[tauri::command]
+fn get_pixabay_key(state: State<'_, AppState>) -> bool {
+    lock(&state).data.pixabay_api_key.is_some()
+}
+
+#[tauri::command]
+fn set_pixabay_key(state: State<'_, AppState>, key: String) -> CmdResult<()> {
+    let key = key.trim();
+    let mut store = lock(&state);
+    let previous = std::mem::replace(&mut store.data.pixabay_api_key, (!key.is_empty()).then(|| key.to_owned()));
+    if let Err(error) = store.save() {
+        store.data.pixabay_api_key = previous;
+        return Err(error);
+    }
+    state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    Ok(())
 }
 
 #[tauri::command]
@@ -131,12 +200,15 @@ fn sync_media(media: &Media, store: &Store) {
     media.sync(store.data.assignments.values().map(|a| &a.item).chain(store.data.local.iter()));
 }
 
-/// Deletes a generated poster once nothing in the library or assignments references the item.
+/// Deletes a generated poster once nothing in the library or assignments references that poster path.
 fn drop_orphan_poster(app: &AppHandle, store: &Store, item: &Item) {
-    let in_use = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.id == item.id);
+    if item.thumb == item.src {
+        return;
+    }
+    let in_use = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.thumb == item.thumb);
     // Only files inside our own cache dir are ours to delete.
     if let (false, Ok(dir)) = (in_use, thumb_dir(app)) {
-        if item.thumb != item.src && Path::new(&item.thumb).starts_with(dir) {
+        if Path::new(&item.thumb).starts_with(dir) {
             let _ = std::fs::remove_file(&item.thumb);
         }
     }
@@ -199,49 +271,166 @@ fn get_assignments(state: State<'_, AppState>) -> BTreeMap<String, Assignment> {
 }
 
 #[tauri::command]
+fn get_autostart(app: AppHandle) -> CmdResult<bool> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+fn change_autostart(app: &AppHandle, enabled: bool) -> CmdResult<()> {
+    if enabled {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn sync_autostart_controls(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || match get_autostart(handle.clone()) {
+        Ok(enabled) => {
+            if let Err(e) = handle.state::<CheckMenuItem<tauri::Wry>>().set_checked(enabled) {
+                logging::log(&format!("Update tray autostart: {e}"));
+            }
+            let _ = handle.emit("autostart-changed", enabled);
+        }
+        Err(e) => logging::log(&format!("Read autostart state: {e}")),
+    }) {
+        logging::log(&format!("Sync autostart controls: {e}"));
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let result = (|| {
+        let mut store = lock(&state);
+        if !store.data.autostart_initialized {
+            store.data.autostart_initialized = true;
+            if let Err(e) = store.save() {
+                store.data.autostart_initialized = false;
+                return Err(e);
+            }
+        }
+        change_autostart(&app, enabled)
+    })();
+    sync_autostart_controls(&app);
+    result
+}
+
+#[tauri::command]
 fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
 
-/// The record to act on for a webview-supplied item. Anything that reads a local file
-/// (every video and image except Wallhaven downloads, whose host is allowlisted in
-/// `resolve_image`) is looked up by id among the backend-owned library and assignments;
-/// the caller's `src`, `thumb` and `origin` are never trusted. Scenes carry no path.
-fn authoritative(store: &Store, item: &Item) -> CmdResult<Item> {
-    if item.kind == Kind::Scene || (item.kind == Kind::Image && item.origin == "wallhaven") {
-        return Ok(item.clone());
+/// Canonical built-in scene catalog.
+fn builtin_scene(id_or_src: &str) -> Option<(&'static str, &'static str)> {
+    match id_or_src {
+        "aurora" => Some(("aurora", "Aurora")),
+        "tides" => Some(("tides", "Tides")),
+        "nebula" => Some(("nebula", "Nebula")),
+        "dunes" => Some(("dunes", "Dunes")),
+        "grid" => Some(("grid", "Horizon Grid")),
+        _ => None,
     }
-    let assigned = store.data.assignments.values().map(|a| &a.item);
-    store.data.local.iter().chain(assigned).find(|i| i.id == item.id && i.origin == "local").cloned().ok_or_else(|| "That file isn't in your library. Import it first.".into())
 }
 
-async fn resolve_image(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
-    if item.origin != "wallhaven" {
-        let p = PathBuf::from(&item.src);
-        return if p.is_file() { Ok(p) } else { Err(format!("“{}” was moved or deleted.", item.title)) };
+/// The record to act on for a webview-supplied item. Built-in scenes are resolved
+/// from the static catalog, allowlisted online sources are validated by `(origin, kind)`
+/// (and host-checked in `resolve_remote_media`), and everything else is looked up by
+/// id among backend-owned local library/assignment records.
+fn authoritative(store: &Store, item: &Item) -> CmdResult<Item> {
+    match (item.origin.as_str(), item.kind) {
+        ("builtin", Kind::Scene) => {
+            let (slug, name) = builtin_scene(&item.src).ok_or("Unknown built-in scene.")?;
+            return Ok(Item {
+                id: format!("scene-{slug}"),
+                kind: Kind::Scene,
+                title: name.into(),
+                thumb: slug.into(),
+                src: slug.into(),
+                width: 0,
+                height: 0,
+                origin: "builtin".into(),
+                score: None,
+            });
+        }
+        ("wallhaven" | "wikimedia" | "cma", Kind::Image) | ("pixabay", Kind::Video) => {
+            return Ok(item.clone());
+        }
+        (_, Kind::Scene) => return Err("Invalid wallpaper source.".into()),
+        _ => {}
     }
+    let assigned = store.data.assignments.values().map(|a| &a.item);
+    store
+        .data
+        .local
+        .iter()
+        .chain(assigned)
+        .find(|i| i.id == item.id && i.origin == "local" && i.kind != Kind::Scene)
+        .cloned()
+        .ok_or_else(|| "That file isn't in your library. Import it first.".into())
+}
+
+async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
     if !library::is_allowed_remote(&item.src) {
         return Err("Refusing to download from an unknown host.".into());
     }
     if !library::is_safe_id(&item.id) {
         return Err("Invalid wallpaper id.".into());
     }
-    let ext = Path::new(&item.src).extension().and_then(|e| e.to_str()).filter(|e| matches!(*e, "jpg" | "jpeg" | "png")).unwrap_or("jpg");
+    let url = url::Url::parse(&item.src).map_err(|e| e.to_string())?;
+    let ext = Path::new(url.path()).extension().and_then(|e| e.to_str())
+        .unwrap_or_default().to_ascii_lowercase();
+    match (item.kind, ext.as_str()) {
+        (Kind::Image, "jpg" | "jpeg" | "png" | "webp") | (Kind::Video, "mp4") => {}
+        _ => return Err("Unsupported wallpaper file extension.".into()),
+    }
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("wallpapers");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("{}.{ext}", item.id));
-    if file.is_file() {
-        return Ok(file);
+    if !file.is_file() {
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+        let dl_timeout = if item.kind == Kind::Video { Duration::from_secs(180) } else { Duration::from_secs(60) };
+        let mut resp = http.get(url).timeout(dl_timeout).send().await
+            .map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
+        if !resp.status().is_success() || !library::is_allowed_remote(resp.url().as_str()) {
+            return Err(format!("Download failed ({}).", resp.status()));
+        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.{}.{seq}.{ext}.part", item.id, std::process::id()));
+        let result = async {
+            let mut output = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+            while let Some(chunk) = resp.chunk().await.map_err(|_| "Wallpaper download interrupted.".to_string())? {
+                output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            }
+            output.flush().await.map_err(|e| e.to_string())?;
+            drop(output);
+            tokio::fs::rename(&tmp, &file).await.map_err(|e| e.to_string())
+        }.await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result?;
     }
-    let resp = http.get(&item.src).send().await.map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Download failed ({}).", resp.status()));
+    if item.kind == Kind::Video {
+        app.asset_protocol_scope().allow_file(&file).map_err(|e| e.to_string())?;
+        app.state::<Media>().register_cached(&item.id, file.clone());
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let tmp = file.with_extension("part");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)
+}
+
+async fn resolve_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<Option<PathBuf>> {
+    match (item.origin.as_str(), item.kind) {
+        ("wallhaven" | "wikimedia" | "cma", Kind::Image) | ("pixabay", Kind::Video) => {
+            resolve_remote_media(app, http, item).await.map(Some)
+        }
+        ("local", Kind::Image) => {
+            let path = PathBuf::from(&item.src);
+            if path.is_file() { Ok(Some(path)) } else { Err(format!("Wallpaper was moved or deleted: {}", item.title)) }
+        }
+        ("local", Kind::Video) | ("builtin", Kind::Scene) => Ok(None),
+        _ => Err("Invalid wallpaper source.".into()),
+    }
 }
 
 fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
@@ -251,29 +440,51 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
     let item = authoritative(&lock(&state), &item)?;
-    let resolved_image = if item.kind == Kind::Image {
-        Some(resolve_image(&app, &state.http, &item).await?)
-    } else {
-        None
-    };
+    let resolved = resolve_media(&app, &state.http, &item).await?;
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
-    match item.kind {
-        Kind::Image => {
-            let path = resolved_image.expect("resolved above");
-            let rect = live::rect_of(&mon);
-            tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
-            live::close(&app, &monitor_id);
-        }
-        Kind::Video | Kind::Scene => live::open(&app, &mon, &item, fit).await?,
-    }
+    apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
     let mut store = lock(&state);
     if let Some(prev) = store.data.assignments.insert(monitor_id, Assignment { item, fit }) {
         drop_orphan_poster(&app, &store, &prev.item);
     }
     sync_media(&media, &store);
-    store.save()
+    // Save the wallpaper before attempting optional OS login registration.
+    store.save()?;
+    if !store.data.autostart_initialized {
+        match change_autostart(&app, true) {
+            Ok(()) => {
+                store.data.autostart_initialized = true;
+                let result = store.save();
+                drop(store);
+                logging::log("Enabled start on login on first wallpaper apply");
+                sync_autostart_controls(&app);
+                result?;
+            }
+            Err(e) => logging::log(&format!("Enable start on login: {e}")),
+        }
+    }
+    Ok(())
+}
+
+async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, resolved: Option<PathBuf>) -> CmdResult<()> {
+    match (item.kind, resolved) {
+        (Kind::Image, Some(path)) => {
+            let rect = live::rect_of(mon);
+            tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path))
+                .await.map_err(|e| e.to_string())??;
+            live::close(app, &mon.id);
+            Ok(())
+        }
+        (Kind::Video, Some(path)) => {
+            let mut cached = item.clone();
+            cached.src = path.to_string_lossy().into_owned();
+            live::open(app, mon, &cached, fit).await
+        }
+        (_, None) => live::open(app, mon, item, fit).await,
+        _ => Err("Invalid wallpaper media.".into()),
+    }
 }
 
 #[tauri::command]
@@ -290,21 +501,84 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
     store.save()
 }
 
-async fn restore_live(app: &AppHandle) {
+fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
+    let mut assignments = store.data.assignments.clone();
+    if !config::migrate_assignment_keys(&mut assignments, monitors) {
+        return false;
+    }
+    std::mem::swap(&mut assignments, &mut store.data.assignments);
+    if let Err(e) = store.save() {
+        store.data.assignments = assignments;
+        logging::log(&format!("Save migrated wallpaper assignments: {e}"));
+        return false;
+    }
+    logging::log("Migrated legacy wallpaper assignments");
+    true
+}
+
+async fn restore_wallpapers(app: &AppHandle) {
     let state = app.state::<AppState>();
     let registry = app.state::<live::LiveWindows>();
-    let _operation = registry.operations.lock().await;
-    let assignments = lock(&state).data.assignments.clone();
-    let Ok(monitors) = monitors::list(app) else { return };
-    for (id, a) in assignments {
-        if a.item.kind == Kind::Image {
-            continue; // static wallpapers persist in the OS
-        }
-        if let Some(mon) = monitors.iter().find(|m| m.id == id) {
-            if let Err(e) = live::open(app, mon, &a.item, a.fit).await {
-                logging::log(&format!("restore {id}: {e}"));
+    if lock(&state).data.assignments.is_empty() {
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut delay = Duration::from_millis(500);
+    let mut restored = BTreeSet::new();
+    logging::log("Restoring saved wallpapers");
+    loop {
+        if !cfg!(windows) || desktop::desktop_ready() {
+            match monitors::list(app) {
+                Ok(monitors) => {
+                    let _operation = registry.operations.lock().await;
+                    let (migrated, assignments) = {
+                        let mut store = lock(&state);
+                        let migrated = migrate_assignments(&mut store, &monitors);
+                        (migrated, store.data.assignments.clone())
+                    };
+                    if migrated {
+                        let _ = app.emit("assignments-changed", ());
+                    }
+                    for monitor in &monitors {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let Some(assignment) = assignments.get(&monitor.id) else { continue };
+                        if restored.contains(&monitor.id) {
+                            continue;
+                        }
+                        let result = async {
+                            let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(5));
+                            let resolved = tokio::time::timeout(budget, resolve_media(app, &state.http, &assignment.item))
+                                .await.map_err(|_| "Wallpaper resolution timed out".to_string())??;
+                            apply_wallpaper(app, monitor, &assignment.item, assignment.fit, resolved).await
+                        }.await;
+                        match result {
+                            Ok(()) => {
+                                logging::log(&format!("Restored wallpaper on {}", monitor.name));
+                                restored.insert(monitor.id.clone());
+                            }
+                            Err(e) => logging::log(&format!("Restore {}: {e}", monitor.name)),
+                        }
+                    }
+                    if assignments.keys().all(|id| restored.contains(id)) {
+                        return;
+                    }
+                }
+                Err(e) => logging::log(&format!("Enumerate displays for wallpaper restore: {e}")),
             }
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let store = lock(&state);
+            for id in store.data.assignments.keys().filter(|id| !restored.contains(*id)) {
+                logging::log(&format!("Wallpaper restore timed out for {id}"));
+            }
+            return;
+        }
+        tokio::time::sleep(delay.min(remaining)).await;
+        delay = (delay * 2).min(Duration::from_secs(4));
     }
 }
 
@@ -333,8 +607,9 @@ fn show_main(app: &AppHandle) {
             Some(w) => {
                 let _ = w.set_focus();
             }
-            None => match WebviewWindowBuilder::from_config(&app, &cfg).and_then(|b| b.build()) {
+            None => match WebviewWindowBuilder::from_config(&app, &cfg).and_then(|b| b.visible(true).build()) {
                 Ok(w) => {
+                    let _ = w.show();
                     let _ = w.set_focus();
                 }
                 Err(e) => logging::log(&format!("recreate main window: {e}")),
@@ -347,7 +622,13 @@ fn show_main(app: &AppHandle) {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Open Parallax", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit (stops live wallpapers)", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let enabled = get_autostart(app.clone()).unwrap_or_else(|e| {
+        logging::log(&format!("Read autostart state: {e}"));
+        false
+    });
+    let autostart = CheckMenuItem::with_id(app, "autostart", "Start on login", true, enabled, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &autostart, &quit])?;
+    app.manage(autostart);
     TrayIconBuilder::with_id("main")
         .tooltip("Parallax")
         .icon(app.default_window_icon().cloned().expect("bundle icon"))
@@ -355,6 +636,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "show" => show_main(app),
+            "autostart" => {
+                let result = get_autostart(app.clone()).and_then(|enabled| set_autostart(app.clone(), !enabled));
+                if let Err(e) = result {
+                    logging::log(&format!("Toggle start on login: {e}"));
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -370,14 +657,25 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             logging::init(app.path().app_log_dir()?);
             let cfg_path = app.path().app_config_dir()?.join("config.json");
-            let store = Store::load(cfg_path);
+            let mut store = Store::load(cfg_path);
+            if !store.data.assignments.is_empty() {
+                match monitors::list(app.handle()) {
+                    Ok(monitors) => { migrate_assignments(&mut store, &monitors); }
+                    Err(e) => logging::log(&format!("Enumerate displays at startup: {e}")),
+                }
+            }
             let assigned = store.data.assignments.values().map(|a| &a.item);
-            for item in store.data.local.iter().chain(assigned).filter(|i| i.origin == "local") {
+            for item in store.data.local.iter().chain(assigned).filter(|i| i.kind != Kind::Scene && i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
             }
             let media = Media::start()?;
@@ -385,19 +683,22 @@ pub fn run() {
             app.manage(media);
             // Re-check every redirect hop against the host allowlist.
             let redirect = reqwest::redirect::Policy::custom(|attempt| {
-                let ok = attempt.url().scheme() == "https" && matches!(attempt.url().host_str(), Some("wallhaven.cc" | "w.wallhaven.cc"));
+                let ok = library::is_allowed_redirect(attempt.url());
                 if ok && attempt.previous().len() < 5 { attempt.follow() } else { attempt.stop() }
             });
             let http = reqwest::Client::builder()
-                .user_agent("Parallax/0.1 (wallpaper engine)")
-                .timeout(std::time::Duration::from_secs(30))
+                .user_agent("Parallax/0.1 (https://github.com/Blianokoji/parallax; multi-monitor wallpaper engine)")
+                .connect_timeout(std::time::Duration::from_secs(15))
                 .redirect(redirect)
                 .build()?;
-            app.manage(AppState { store: Mutex::new(store), http });
+            app.manage(AppState { store: Mutex::new(store), http, pixabay_searches: Mutex::default() });
             app.manage(live::LiveWindows::default());
             setup_tray(app.handle())?;
+            if !std::env::args().any(|arg| arg == "--autostart") {
+                show_main(app.handle());
+            }
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { restore_live(&handle).await });
+            tauri::async_runtime::spawn(async move { restore_wallpapers(&handle).await });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || backfill_posters(&handle));
             Ok(())
@@ -407,7 +708,7 @@ pub fn run() {
                 live::on_destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_media_base, get_assignments, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
         .build(tauri::generate_context!())
         .expect("error while building Parallax")
         .run(|_app, event| {
@@ -446,33 +747,41 @@ mod tests {
     }
 
     #[test]
-    fn forged_videos_and_local_files_are_rejected() {
+    fn forged_videos_scenes_and_local_files_are_rejected() {
         let s = store();
-        // Forged origin must not skip validation (the old bypass).
+        // Forged origin must not skip validation.
         for origin in ["wallhaven", "builtin", "anything"] {
             assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/Windows/secret.mp4", origin)).is_err());
             // A known id with a forged origin still yields only the stored record.
             let known = authoritative(&s, &item("local-0", Kind::Video, "C:/Windows/secret.mp4", origin)).unwrap();
             assert_eq!((known.src.as_str(), known.origin.as_str()), ("C:/v/real.mp4", "local"));
         }
-        // Unknown id with a known path is not enough, and a non-wallhaven image is a local file read.
+        // Forged scene with local origin or unknown scene id must be rejected.
+        assert!(authoritative(&s, &item("evil", Kind::Scene, "C:/Windows/secret.txt", "local")).is_err());
+        assert!(authoritative(&s, &item("scene-evil", Kind::Scene, "not-a-scene", "builtin")).is_err());
+        // Unknown id with a known path is not enough, and a non-allowlisted image is a local file read.
         assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/v/real.mp4", "local")).is_err());
         assert!(authoritative(&s, &item("x", Kind::Image, "C:/Windows/secret.png", "builtin")).is_err());
     }
 
     #[test]
-    fn scenes_and_wallhaven_images_pass_through() {
+    fn scenes_and_allowlisted_remote_items_pass_through() {
         let s = store();
-        assert!(authoritative(&s, &item("scene-aurora", Kind::Scene, "aurora", "builtin")).is_ok());
-        // Remote downloads are constrained later by the host allowlist in resolve_image.
+        let sc = authoritative(&s, &item("scene-aurora", Kind::Scene, "aurora", "builtin")).unwrap();
+        assert_eq!((sc.id.as_str(), sc.src.as_str(), sc.origin.as_str()), ("scene-aurora", "aurora", "builtin"));
         assert!(authoritative(&s, &item("abc123", Kind::Image, "https://w.wallhaven.cc/full/ab/x.jpg", "wallhaven")).is_ok());
+        assert!(authoritative(&s, &item("wmc-1", Kind::Image, "https://upload.wikimedia.org/a.jpg", "wikimedia")).is_ok());
+        assert!(authoritative(&s, &item("cma-1", Kind::Image, "https://openaccess-cdn.clevelandart.org/a.jpg", "cma")).is_ok());
+        assert!(authoritative(&s, &item("pxv-1", Kind::Video, "https://cdn.pixabay.com/a.mp4", "pixabay")).is_ok());
     }
 
     #[test]
-    fn media_routes_follow_library_and_assignments() {
+    fn media_routes_follow_library_and_assignments_and_ignore_scenes() {
         let media = Media::start().unwrap();
         let mut s = store();
+        s.data.assignments.insert("D2".into(), Assignment { item: item("evil-scene", Kind::Scene, "C:/Windows/secret.txt", "local"), fit: Fit::Cover });
         sync_media(&media, &s);
+        assert_eq!(media.lookup("evil-scene"), None);
         assert_eq!(media.lookup("local-0"), Some(PathBuf::from("C:/v/real.mp4")));
         // An assigned item stays routable (and keeps its poster) after leaving the library.
         s.data.assignments.get_mut("D1").unwrap().item.thumb = "C:/cache/thumbs/p.jpg".into();

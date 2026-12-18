@@ -47,7 +47,7 @@ function mountVideo(src: string, fit: FitMode): () => void {
     if (resumeAt === undefined) return;
     video.currentTime = resumeAt;
     resumeAt = undefined;
-    void video.play().catch(() => {});
+    if (!document.hidden) void video.play().catch(() => {});
   };
   const recover = (delay: number) => {
     if (timer !== undefined) return;

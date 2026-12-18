@@ -155,8 +155,21 @@ p { margin: 0; }
 }
 .tabs button:hover { color: var(--ink); }
 .tabs button[aria-selected="true"] { background: var(--raise); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / 0.4); }
-.lib-tools { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+.lib-tools { margin-left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
 .lib-sub { padding: 10px 18px 12px; color: var(--ink-2); font-size: 13px; }
+
+.source-select, .key-form input {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+}
+.key-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.key-form input { flex: 1 1 140px; min-width: 0; }
+.key-error:not(:empty) { flex-basis: 100%; color: var(--red); }
 
 .search {
   display: flex; align-items: center; gap: 8px; width: 240px; height: 32px; padding: 0 10px;
@@ -173,6 +186,7 @@ p { margin: 0; }
 .track::after { content: ""; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--ink-2); transition: transform 0.25s var(--ease), background 0.2s; }
 .switch input:checked + .track { background: var(--red); }
 .switch input:checked + .track::after { transform: translateX(12px); background: #fff; }
+.login-switch input:checked + .track { background: var(--ink-3); }
 .switch input:focus-visible + .track { outline: 2px solid var(--red); outline-offset: 2px; }
 
 .grid-scroll { min-height: 0; overflow: auto; padding: 0 18px 18px; }

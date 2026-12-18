@@ -5,7 +5,7 @@
 //! async runtime, so 4K video never competes with UI work. It binds
 //! `127.0.0.1` only and serves nothing but ids in the registry, behind a
 //! per-session random token: `/media/<token>/<id>`.
-use crate::library::{is_safe_id, Item};
+use crate::library::{is_safe_id, Item, Kind};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{Ipv4Addr, TcpListener as StdListener};
@@ -29,6 +29,7 @@ struct Inner {
     token: String,
     port: u16,
     files: RwLock<HashMap<String, PathBuf>>,
+    cached: RwLock<HashMap<String, PathBuf>>,
 }
 
 /// Cheap-to-clone handle: the registry plus the running server's address.
@@ -43,7 +44,7 @@ impl Media {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
         let token = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let media = Media(Arc::new(Inner { token, port: listener.local_addr()?.port(), files: RwLock::default() }));
+        let media = Media(Arc::new(Inner { token, port: listener.local_addr()?.port(), files: RwLock::default(), cached: RwLock::default() }));
         let server = media.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(listener) = TcpListener::from_std(listener) else { return };
@@ -73,11 +74,11 @@ impl Media {
     }
 
     /// Replaces the whole registry with the routes for `items`: `<id>` for each local
-    /// item's file and `thumb-<id>` for a separate poster. Later items win an id clash.
-    /// Callers pass only backend-owned records (the library and the assignments).
+    /// image/video item's file and `thumb-<id>` for a separate poster. Scenes are never
+    /// registered. Later items win an id clash.
     pub fn sync<'a>(&self, items: impl IntoIterator<Item = &'a Item>) {
         let mut files = HashMap::new();
-        for item in items.into_iter().filter(|i| i.origin == "local" && is_safe_id(&i.id)) {
+        for item in items.into_iter().filter(|i| i.kind != Kind::Scene && i.origin == "local" && is_safe_id(&i.id)) {
             files.insert(item.id.clone(), PathBuf::from(&item.src));
             if item.thumb != item.src {
                 files.insert(format!("thumb-{}", item.id), PathBuf::from(&item.thumb));
@@ -86,8 +87,16 @@ impl Media {
         *self.0.files.write().unwrap_or_else(|p| p.into_inner()) = files;
     }
 
+    /// Registers a backend-downloaded cached remote video (e.g., Pixabay MP4 in `$APPCACHE/wallpapers`).
+    pub fn register_cached(&self, id: &str, path: PathBuf) {
+        if is_safe_id(id) {
+            self.0.cached.write().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), path);
+        }
+    }
+
     pub(crate) fn lookup(&self, id: &str) -> Option<PathBuf> {
         self.0.files.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned()
+            .or_else(|| self.0.cached.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned())
     }
 
     /// Serves keep-alive requests until the peer closes, errs, or asks for `Connection: close`.

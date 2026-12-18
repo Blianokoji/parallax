@@ -5,18 +5,21 @@ import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
 import { listen } from "@tauri-apps/api/event";
-import { api, errorText, hasPoster, inTauri, initMedia, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
+import { api, errorText, hasPoster, inTauri, initMedia, mediaUrl, type Assignment, type Fit, type Item, type Monitor, type OnlineSource } from "./api";
 import { icon } from "./icons";
 import { SCENES, mountScene, type SceneHandle } from "./live/scenes";
 
-type Tab = "wallhaven" | "local" | "scenes";
+type Tab = "online" | "local" | "scenes";
 type Region = "map" | "library" | "inspector";
 
 const state = {
   monitors: [] as Monitor[],
   selected: null as string | null,
   assignments: {} as Record<string, Assignment>,
-  tab: "wallhaven" as Tab,
+  tab: "online" as Tab,
+  source: "wallhaven" as OnlineSource,
+  pixabayConfigured: false,
+  editingPixabayKey: false,
   query: "",
   matchRatio: true,
   page: 1,
@@ -24,12 +27,19 @@ const state = {
   results: [] as Item[],
   local: [] as Item[],
   loading: false,
-  libraryError: null as string | null,
+  libraryError: null as { message: string; page: number } | null,
   preview: null as Item | null,
   fit: "cover" as Fit,
   busy: false,
   status: null as { tone: "ok" | "err"; text: string } | null,
   desktopReady: true,
+};
+
+const SOURCE_LABEL: Record<OnlineSource, string> = {
+  wallhaven: "Wallhaven",
+  wikimedia: "Wikimedia",
+  cma: "Cleveland Art",
+  pixabay: "Pixabay Video",
 };
 
 const FIT_LABEL: Record<Fit, string> = { cover: "Fill", contain: "Fit", fill: "Stretch" };
@@ -83,8 +93,8 @@ function media(item: Item, fit: Fit, region: Region, opts: { full?: boolean } = 
     });
     return c;
   }
-  const playing = item.kind === "video" && region === "inspector";
-  if (item.kind === "video" && !playing && !hasPoster(item)) {
+  const playing = item.kind === "video" && item.origin !== "pixabay" && region === "inspector";
+  if (item.kind === "video" && item.origin !== "pixabay" && !playing && !hasPoster(item)) {
     // No poster image (ffmpeg missing): a paused first frame. Grid and map never play video.
     const v = document.createElement("video");
     Object.assign(v, { muted: true, playsInline: true, preload: "metadata", disablePictureInPicture: true });
@@ -106,7 +116,7 @@ function media(item: Item, fit: Fit, region: Region, opts: { full?: boolean } = 
   img.alt = "";
   img.decoding = "async";
   img.loading = "lazy";
-  img.src = mediaUrl(item, opts.full && item.origin === "local" ? "src" : "thumb");
+  if (item.thumb) img.src = mediaUrl(item, opts.full && item.origin === "local" ? "src" : "thumb");
   img.style.objectFit = fit;
   return img;
 }
@@ -127,6 +137,7 @@ $("#app").innerHTML = `
     <span>Parallax</span>
   </div>
   <p class="sheet-meta" id="sheet-meta" aria-live="polite"></p>
+  <label class="switch login-switch"><input id="autostart" type="checkbox" disabled/><span class="track" aria-hidden="true"></span>Start on login</label>
   <button class="icon-btn" id="refresh" title="Re-detect displays" aria-label="Re-detect displays">${icon("refresh")}</button>
 </header>
 <main class="sheet">
@@ -138,7 +149,7 @@ $("#app").innerHTML = `
     <div class="lib-head">
       <h2 id="lib-h">Library</h2>
       <div class="tabs" role="tablist" aria-label="Sources">
-        <button role="tab" data-tab="wallhaven">${icon("star")}Wallhaven</button>
+        <button role="tab" data-tab="online">${icon("star")}Online</button>
         <button role="tab" data-tab="local">${icon("image")}My files</button>
         <button role="tab" data-tab="scenes">${icon("wave")}Live scenes</button>
       </div>
@@ -252,12 +263,30 @@ function renderLibraryChrome() {
     b.tabIndex = on ? 0 : -1;
   });
   const tools = $("#lib-tools");
-  if (state.tab === "wallhaven") {
+  if (state.tab === "online") {
+    const sourceLabel = SOURCE_LABEL[state.source];
     tools.innerHTML = `
+      <select class="source-select" id="online-source" aria-label="Wallpaper source">
+        ${Object.entries(SOURCE_LABEL).map(([id, label]) => `<option value="${id}" ${id === state.source ? "selected" : ""}>${label}</option>`).join("")}
+      </select>
       <form class="search" id="search" role="search">
-        ${icon("search")}<input id="q" type="search" placeholder="Search Wallhaven" aria-label="Search Wallhaven" value="${esc(state.query)}" />
+        ${icon("search")}<input id="q" type="search" placeholder="Search ${sourceLabel}" aria-label="Search ${sourceLabel}" value="${esc(state.query)}" />
       </form>
-      <label class="switch"><input type="checkbox" id="match" ${state.matchRatio ? "checked" : ""}/><span class="track" aria-hidden="true"></span>Only ${m ? m.ratio : "matching"}</label>`;
+      <label class="switch"><input type="checkbox" id="match" ${state.matchRatio ? "checked" : ""}/><span class="track" aria-hidden="true"></span>Only ${m ? m.ratio : "matching"}</label>
+      ${state.source === "pixabay" && state.pixabayConfigured ? `<button class="btn" id="change-key">Change key</button>` : ""}`;
+    $("#online-source").addEventListener("change", (e) => {
+      state.source = (e.target as HTMLSelectElement).value as OnlineSource;
+      state.editingPixabayKey = false;
+      state.query = ($("#q") as HTMLInputElement).value;
+      renderLibraryChrome();
+      $("#online-source").focus();
+      void search(1);
+    });
+    $("#change-key")?.addEventListener("click", () => {
+      state.editingPixabayKey = true;
+      renderGrid();
+      $("#pixabay-key").focus();
+    });
     $("#search").addEventListener("submit", (e) => {
       e.preventDefault();
       state.query = ($("#q") as HTMLInputElement).value;
@@ -283,13 +312,53 @@ function renderGrid() {
   disposeRegion("library");
   const grid = $("#grid");
   const m = selectedMonitor();
+  if (state.tab === "online" && state.source === "pixabay" && (!state.pixabayConfigured || state.editingPixabayKey)) {
+    grid.innerHTML = `<div class="notice">${icon("film")}<div>
+      <p>${state.pixabayConfigured ? "Paste a replacement Pixabay API key or clear the saved key." : "Get a free API key from your Pixabay account and paste it here to browse videos."}</p>
+      <form class="key-form" id="pixabay-key-form">
+        <input id="pixabay-key" type="password" aria-label="Pixabay API key" placeholder="Pixabay API key" autocomplete="off" required />
+        <button class="btn" type="submit">Save key</button>
+        ${state.pixabayConfigured ? `<button class="btn" type="button" id="clear-key">Clear key</button><button class="btn" type="button" id="cancel-key">Cancel</button>` : ""}
+        <span class="key-error" role="alert"></span>
+      </form>
+    </div></div>`;
+    const form = $("#pixabay-key-form");
+    const saveKey = async (key: string) => {
+      for (const button of form.querySelectorAll("button")) button.disabled = true;
+      try {
+        await api.setPixabayKey(key);
+        state.pixabayConfigured = Boolean(key);
+        state.editingPixabayKey = false;
+        if (state.tab === "online" && state.source === "pixabay") {
+          renderLibraryChrome();
+          void search(1);
+        }
+      } catch (e) {
+        form.querySelector(".key-error")!.textContent = errorText(e);
+        for (const button of form.querySelectorAll("button")) button.disabled = false;
+      }
+    };
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const key = ($("#pixabay-key") as HTMLInputElement).value.trim();
+      if (key) void saveKey(key);
+    });
+    $("#clear-key")?.addEventListener("click", () => void saveKey(""));
+    $("#cancel-key")?.addEventListener("click", () => {
+      state.editingPixabayKey = false;
+      renderGrid();
+      $("#change-key").focus();
+    });
+    return;
+  }
   if (state.loading && !currentItems().length) {
     grid.innerHTML = Array.from({ length: 8 }, (_, i) => `<div class="card skeleton" style="--ar:${i % 3 ? 16 / 9 : 9 / 16}"></div>`).join("");
     return;
   }
-  if (state.libraryError && state.tab === "wallhaven") {
-    grid.innerHTML = `<div class="notice">${icon("alert")}<div><p>${esc(state.libraryError)}</p><button class="btn" id="retry">Try again</button></div></div>`;
-    $("#retry").addEventListener("click", () => search(state.page));
+  if (state.libraryError && state.tab === "online") {
+    const { message, page } = state.libraryError;
+    grid.innerHTML = `<div class="notice">${icon("alert")}<div><p>${esc(message)}</p><button class="btn" id="retry">Try again</button></div></div>`;
+    $("#retry").addEventListener("click", () => search(page));
     return;
   }
   const items = currentItems();
@@ -297,16 +366,14 @@ function renderGrid() {
     grid.innerHTML =
       state.tab === "local"
         ? `<div class="notice">${icon("image")}<div><p>No files yet. Import images or MP4/WebM videos from your PC; they stay where they are.</p><button class="btn" id="import2">${icon("plus")}Import files</button></div></div>`
-        : `<div class="notice">${icon("search")}<div><p>No ${m ? m.ratio : ""} results${state.query ? ` for “${esc(state.query)}”` : ""}.</p><button class="btn" id="widen">Show all ratios</button></div></div>`;
+        : `<div class="notice">${icon("search")}<div><p>No${state.matchRatio && m ? ` ${m.ratio}` : ""} results${state.query ? ` for “${esc(state.query)}”` : ""}.</p>${state.matchRatio ? `<button class="btn" id="widen">Show all ratios</button>` : ""}</div></div>`;
     $("#import2")?.addEventListener("click", importFiles);
     $("#widen")?.addEventListener("click", () => {
       state.matchRatio = false;
       renderLibraryChrome();
       search(1);
     });
-    return;
-  }
-  grid.replaceChildren();
+  } else grid.replaceChildren();
   for (const item of items) {
     const ar = item.kind === "scene" || !item.width ? (m ? m.width / m.height : 16 / 9) : item.width / item.height;
     const card = document.createElement("button");
@@ -346,7 +413,7 @@ function renderGrid() {
     }
     grid.append(card);
   }
-  if (state.tab === "wallhaven" && state.page < state.lastPage) {
+  if (state.tab === "online" && state.page < state.lastPage) {
     const more = document.createElement("div");
     more.className = "more";
     more.innerHTML = `<button class="btn" ${state.loading ? "disabled" : ""}>${state.loading ? "Loading…" : "Load more"}</button>`;
@@ -459,23 +526,32 @@ async function search(page: number) {
   const m = selectedMonitor();
   if (!m) return;
   const seq = ++searchSeq;
-  state.loading = true;
   state.libraryError = null;
-  if (page === 1) state.results = [];
+  if (page === 1) {
+    state.results = [];
+    state.page = 1;
+    state.lastPage = 1;
+  }
+  if (state.source === "pixabay" && !state.pixabayConfigured) {
+    state.loading = false;
+    renderGrid();
+    return;
+  }
+  state.loading = true;
   renderGrid();
   try {
-    const res = await api.searchWallhaven(state.query, m.width, m.height, state.matchRatio, page);
+    const res = await api.searchOnline(state.source, state.query, m.width, m.height, state.matchRatio, page);
     if (seq !== searchSeq) return;
     state.results = page === 1 ? res.items : [...state.results, ...res.items];
     state.page = page;
     state.lastPage = res.lastPage;
   } catch (e) {
     if (seq !== searchSeq) return;
-    state.libraryError = errorText(e);
+    state.libraryError = { message: errorText(e), page };
   } finally {
     if (seq === searchSeq) {
       state.loading = false;
-      if (state.tab === "wallhaven") renderGrid();
+      if (state.tab === "online") renderGrid();
     }
   }
 }
@@ -488,7 +564,7 @@ async function loadLocal() {
 }
 
 async function refreshLibrary() {
-  if (state.tab === "wallhaven") return search(1);
+  if (state.tab === "online") return search(1);
   if (state.tab === "local") {
     await loadLocal();
     renderGrid();
@@ -525,6 +601,7 @@ async function applyItem(item: Item) {
   try {
     await api.apply(m.id, item, item.kind === "scene" ? "cover" : state.fit);
     state.assignments = await api.assignments();
+    if (!inTauri) autostart.checked = await api.getAutostart();
     // The user may have selected another display while this was downloading.
     if (state.selected === m.id) {
       state.preview = null;
@@ -579,7 +656,7 @@ async function loadMonitors(initial = false) {
 document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
   b.addEventListener("click", () => {
     state.tab = b.dataset.tab as Tab;
-    searchSeq++; // drop any in-flight Wallhaven response
+    searchSeq++; // drop any in-flight online response
     state.loading = false;
     renderLibraryChrome();
     renderGrid();
@@ -596,25 +673,55 @@ document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
 });
 $("#refresh").addEventListener("click", () => loadMonitors(true));
 
-(async () => {
-  // The backend fills in posters and sizes for older imports after startup. Listen
-  // before reading any state so a backfill that finishes early can't be missed.
-  if (inTauri) {
-    await listen("library-updated", async () => {
-      try {
-        state.assignments = await api.assignments();
-        renderMap();
-        if (state.tab === "local") {
-          await loadLocal();
-          renderGrid();
-        }
-      } catch (e) {
-        setStatus("err", errorText(e));
-      }
-    });
-  }
+const autostart = document.querySelector<HTMLInputElement>("#autostart")!;
+autostart.addEventListener("change", async () => {
+  const enabled = autostart.checked;
+  autostart.disabled = true;
   try {
-    [state.assignments, state.desktopReady] = await Promise.all([api.assignments(), api.desktopReady()]);
+    await api.setAutostart(enabled);
+  } catch (e) {
+    autostart.checked = await api.getAutostart().catch(() => !enabled);
+    setStatus("err", errorText(e));
+    renderInspector();
+  } finally {
+    autostart.disabled = false;
+  }
+});
+
+async function initAutostart() {
+  if (inTauri) {
+    await listen<boolean>("autostart-changed", ({ payload }) => { autostart.checked = payload; });
+  }
+  autostart.checked = await api.getAutostart();
+  autostart.disabled = false;
+}
+
+(async () => {
+  void initAutostart().catch((e) => {
+    setStatus("err", errorText(e));
+    renderInspector();
+  });
+  try {
+    // Subscribe before initial state fetch so startup backfill / restore events are never missed.
+    if (inTauri) {
+      await listen("library-updated", async () => {
+        try {
+          state.assignments = await api.assignments();
+          renderMap();
+          if (state.tab === "local") {
+            await loadLocal();
+            renderGrid();
+          }
+        } catch (e) {
+          setStatus("err", errorText(e));
+        }
+      });
+      await listen("assignments-changed", async () => {
+        state.assignments = await api.assignments();
+        await loadMonitors(true);
+      });
+    }
+    [state.assignments, state.desktopReady, state.pixabayConfigured] = await Promise.all([api.assignments(), api.desktopReady(), api.getPixabayKey()]);
   } catch (e) {
     setStatus("err", errorText(e));
   }

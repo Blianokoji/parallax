@@ -2,6 +2,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { mockApi } from "./mock";
 
+export type OnlineSource = "wallhaven" | "wikimedia" | "cma" | "pixabay";
 export type Kind = "image" | "video" | "scene";
 export type Fit = "cover" | "contain" | "fill";
 export type Orientation = "landscape" | "portrait" | "square";
@@ -28,7 +29,7 @@ export interface Item {
   src: string;
   width: number;
   height: number;
-  origin: "wallhaven" | "local" | "builtin";
+  origin: OnlineSource | "local" | "builtin";
   score?: number | null;
 }
 
@@ -46,11 +47,15 @@ export const inTauri = "__TAURI_INTERNALS__" in window;
 
 const real = {
   monitors: () => invoke<Monitor[]>("get_monitors"),
-  searchWallhaven: (query: string, width: number, height: number, matchRatio: boolean, page: number) =>
-    invoke<Page>("search_wallhaven", { query, width, height, matchRatio, page }),
+  searchOnline: (source: OnlineSource, query: string, width: number, height: number, matchRatio: boolean, page: number) =>
+    invoke<Page>("search_online", { source, query, width, height, matchRatio, page }),
+  getPixabayKey: () => invoke<boolean>("get_pixabay_key"),
+  setPixabayKey: (key: string) => invoke<void>("set_pixabay_key", { key }),
   local: (width: number, height: number) => invoke<Item[]>("get_local", { width, height }),
   removeLocal: (id: string) => invoke<void>("remove_local", { id }),
   assignments: () => invoke<Record<string, Assignment>>("get_assignments"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   desktopReady: () => invoke<boolean>("desktop_status"),
   apply: (monitorId: string, item: Item, fit: Fit) => invoke<void>("apply", { monitorId, item, fit }),
   clear: (monitorId: string) => invoke<void>("clear", { monitorId }),
