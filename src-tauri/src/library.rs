@@ -356,7 +356,8 @@ impl CmaDimension {
 #[derive(Deserialize)]
 struct CmaArtwork {
     id: u64,
-    title: String,
+    #[serde(default)]
+    title: Option<String>,
     images: Option<CmaImages>,
 }
 
@@ -400,14 +401,22 @@ pub fn parse_cma(json: &str) -> Result<Page, String> {
                     web.height.as_ref().and_then(CmaDimension::pixels),
                 ),
             };
+            let (width, height) = match (width, height) {
+                (Some(w), Some(h)) => (w, h),
+                _ => (0, 0),
+            };
+            let title = artwork
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Cleveland Art {}", artwork.id));
             Some(Item {
                 id: format!("cma-{}", artwork.id),
                 kind: Kind::Image,
-                title: artwork.title,
+                title,
                 thumb,
                 src,
-                width: width.unwrap_or_default(),
-                height: height.unwrap_or_default(),
+                width,
+                height,
                 origin: "cma".into(),
                 score: None,
             })

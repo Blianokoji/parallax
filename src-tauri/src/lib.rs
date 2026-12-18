@@ -71,6 +71,11 @@ async fn search_online(state: State<'_, AppState>, source: Source, query: String
             let store = lock(&state);
             if key.is_some() && store.data.pixabay_api_key == key {
                 let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.len() >= 32 {
+                    if let Some(oldest) = cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
+                        cache.remove(&oldest);
+                    }
+                }
                 cache.insert(url, (Instant::now(), results.clone()));
             }
             results
@@ -81,6 +86,9 @@ async fn search_online(state: State<'_, AppState>, source: Source, query: String
         if match_ratio && width > 0 && height > 0 {
             let ratio = f64::from(width) / f64::from(height);
             results.items.retain(|item| {
+                if item.width == 0 || item.height == 0 {
+                    return false;
+                }
                 let item_ratio = f64::from(item.width) / f64::from(item.height);
                 (item_ratio / ratio).ln().abs() < 0.12
             });
@@ -92,7 +100,7 @@ async fn search_online(state: State<'_, AppState>, source: Source, query: String
 
 async fn fetch_page(http: &reqwest::Client, source: Source, url: &str) -> CmdResult<Page> {
     let name = source.name();
-    let resp = http.get(url).send().await
+    let resp = http.get(url).timeout(Duration::from_secs(30)).send().await
         .map_err(|_| format!("Couldn't reach {name}. Check your connection and try again."))?;
     if !resp.status().is_success() {
         return Err(format!("{name} returned {}. Check your settings and try again.", resp.status()));
@@ -256,31 +264,29 @@ async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &It
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("wallpapers");
     let file = dir.join(format!("{}.{ext}", item.id));
     if !file.is_file() {
-        // Serialize writes so restore and interactive apply share the same download.
-        static CACHE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _write = CACHE_WRITE.lock().await;
-        if !file.is_file() {
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-            let mut resp = http.get(url).send().await
-                .map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
-            if !resp.status().is_success() || !library::is_allowed_remote(resp.url().as_str()) {
-                return Err(format!("Download failed ({}).", resp.status()));
-            }
-            let tmp = file.with_extension(format!("{ext}.part"));
-            let result = async {
-                let mut output = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-                while let Some(chunk) = resp.chunk().await.map_err(|_| "Wallpaper download interrupted.".to_string())? {
-                    output.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                }
-                output.flush().await.map_err(|e| e.to_string())?;
-                drop(output);
-                tokio::fs::rename(&tmp, &file).await.map_err(|e| e.to_string())
-            }.await;
-            if result.is_err() {
-                let _ = tokio::fs::remove_file(&tmp).await;
-            }
-            result?;
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+        let dl_timeout = if item.kind == Kind::Video { Duration::from_secs(180) } else { Duration::from_secs(60) };
+        let mut resp = http.get(url).timeout(dl_timeout).send().await
+            .map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
+        if !resp.status().is_success() || !library::is_allowed_remote(resp.url().as_str()) {
+            return Err(format!("Download failed ({}).", resp.status()));
         }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.{}.{seq}.{ext}.part", item.id, std::process::id()));
+        let result = async {
+            let mut output = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+            while let Some(chunk) = resp.chunk().await.map_err(|_| "Wallpaper download interrupted.".to_string())? {
+                output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            }
+            output.flush().await.map_err(|e| e.to_string())?;
+            drop(output);
+            tokio::fs::rename(&tmp, &file).await.map_err(|e| e.to_string())
+        }.await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result?;
     }
     if item.kind == Kind::Video {
         app.asset_protocol_scope().allow_file(&file).map_err(|e| e.to_string())?;
@@ -518,7 +524,7 @@ pub fn run() {
             });
             let http = reqwest::Client::builder()
                 .user_agent("Parallax/0.1 (https://github.com/Blianokoji/parallax; multi-monitor wallpaper engine)")
-                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(15))
                 .redirect(redirect)
                 .build()?;
             app.manage(AppState { store: Mutex::new(store), http, pixabay_searches: Mutex::default() });
