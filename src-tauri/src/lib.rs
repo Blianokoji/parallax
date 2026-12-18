@@ -2,6 +2,7 @@ mod config;
 mod desktop;
 mod library;
 mod live;
+mod logging;
 mod monitors;
 mod suggest;
 
@@ -161,8 +162,10 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
-    let mon = find_monitor(&app, &monitor_id)?;
     check_known_local(&state, &item)?;
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
+    let mon = find_monitor(&app, &monitor_id)?;
     match item.kind {
         Kind::Image => {
             let path = resolve_image(&app, &state.http, &item).await?;
@@ -170,7 +173,7 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
             tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
             live::close(&app, &monitor_id);
         }
-        Kind::Video | Kind::Scene => live::open(&app, &mon, &item, fit)?,
+        Kind::Video | Kind::Scene => live::open(&app, &mon, &item, fit).await?,
     }
     let mut store = lock(&state);
     store.data.assignments.insert(monitor_id, Assignment { item, fit });
@@ -178,15 +181,19 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
 }
 
 #[tauri::command]
-fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -> CmdResult<()> {
+async fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -> CmdResult<()> {
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
     live::close(&app, &monitor_id);
     let mut store = lock(&state);
     store.data.assignments.remove(&monitor_id);
     store.save()
 }
 
-fn restore_live(app: &AppHandle) {
+async fn restore_live(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
     let assignments = lock(&state).data.assignments.clone();
     let Ok(monitors) = monitors::list(app) else { return };
     for (id, a) in assignments {
@@ -194,8 +201,8 @@ fn restore_live(app: &AppHandle) {
             continue; // static wallpapers persist in the OS
         }
         if let Some(mon) = monitors.iter().find(|m| m.id == id) {
-            if let Err(e) = live::open(app, mon, &a.item, a.fit) {
-                eprintln!("restore {id}: {e}");
+            if let Err(e) = live::open(app, mon, &a.item, a.fit).await {
+                logging::log(&format!("restore {id}: {e}"));
             }
         }
     }
@@ -235,8 +242,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            logging::init(app.path().app_log_dir()?);
             let cfg_path = app.path().app_config_dir()?.join("config.json");
             let store = Store::load(cfg_path);
             let assigned = store.data.assignments.values().map(|a| &a.item);
@@ -257,10 +266,13 @@ pub fn run() {
             app.manage(live::LiveWindows::default());
             setup_tray(app.handle())?;
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { restore_live(&handle) });
+            tauri::async_runtime::spawn(async move { restore_live(&handle).await });
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                live::on_destroyed(window.app_handle(), window.label());
+            }
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();

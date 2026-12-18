@@ -1,13 +1,14 @@
 //! Windows: IDesktopWallpaper for static images, WorkerW re-parenting for live windows.
 use super::{best_match, Rect};
 use std::path::Path;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DWPOS_FILL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetWindowLongPtrW, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetParent, GetWindowLongPtrW, IsWindow, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
     SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     WS_THICKFRAME, WS_VISIBLE,
 };
@@ -64,33 +65,76 @@ unsafe extern "system" fn find_defview_host(top: HWND, out: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// The window that live wallpapers should be children of.
-fn desktop_layer() -> Option<HWND> {
+static WORKER_W: AtomicIsize = AtomicIsize::new(0);
+
+fn find_worker(progman: HWND) -> Option<HWND> {
     unsafe {
-        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
-        // Ask Explorer to spawn the WorkerW layer between wallpaper and icons.
-        for (wp, lp) in [(0xD, 0x1), (0, 0)] {
-            let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(wp), LPARAM(lp), SMTO_NORMAL, 1000, None);
-        }
         // Win11 24H2+: WorkerW is a child of Progman.
         if let Ok(worker) = FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null()) {
             return Some(worker);
         }
-        // Older layout: the top-level WorkerW following the one hosting SHELLDLL_DefView.
+        // Older layout: the top-level WorkerW follows the window hosting the icons.
         let mut host = HWND::default();
         let _ = EnumWindows(Some(find_defview_host), LPARAM(&mut host as *mut HWND as isize));
-        if !host.is_invalid() {
-            if let Ok(worker) = FindWindowExW(None, Some(host), w!("WorkerW"), PCWSTR::null()) {
-                return Some(worker);
+        if host.is_invalid() {
+            return None;
+        }
+        FindWindowExW(None, Some(host), w!("WorkerW"), PCWSTR::null()).ok()
+    }
+}
+
+/// Resolve the current Explorer layer. Only the main-thread pin may ask Explorer to create it.
+fn desktop_layer(create: bool) -> Option<HWND> {
+    unsafe {
+        let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) else {
+            WORKER_W.store(0, Ordering::Relaxed);
+            return None;
+        };
+        let cached = HWND(WORKER_W.load(Ordering::Relaxed) as _);
+        if IsWindow(Some(cached)).as_bool() && GetParent(cached).ok() == Some(progman) {
+            // A recycled HWND may belong to a different child of Progman.
+            let mut class = [0; 16];
+            let len = GetClassNameW(cached, &mut class);
+            if &class[..len as usize] == w!("WorkerW").as_wide() {
+                return Some(cached);
             }
         }
-        Some(progman)
+
+        // Recheck the legacy top-level z-order and discover any replacement layer.
+        let existing = find_worker(progman);
+        WORKER_W.store(0, Ordering::Relaxed);
+        let worker = existing.or_else(|| {
+            if !create {
+                return None;
+            }
+            for (wp, lp) in [(0xD, 0x1), (0, 0)] {
+                let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(wp), LPARAM(lp), SMTO_NORMAL, 1000, None);
+                if let Some(worker) = find_worker(progman) {
+                    return Some(worker);
+                }
+            }
+            None
+        });
+        if let Some(worker) = worker {
+            WORKER_W.store(worker.0 as isize, Ordering::Relaxed);
+        }
+        worker.or(Some(progman))
+    }
+}
+
+pub fn is_pinned_valid(window: &tauri::WebviewWindow) -> bool {
+    let layer = desktop_layer(false);
+    let Ok(hwnd) = window.hwnd() else { return false };
+    let hwnd = HWND(hwnd.0);
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && GetParent(hwnd).ok().is_some_and(|parent| Some(parent) == layer)
     }
 }
 
 pub fn pin_behind_icons(window: &tauri::WebviewWindow, rect: Rect) -> Result<(), String> {
     let hwnd = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
-    let parent = desktop_layer().ok_or("Explorer's desktop window (Progman) was not found.")?;
+    let parent = desktop_layer(true).ok_or("Explorer's desktop window (Progman) was not found.")?;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let style = (style & !(WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0)) | WS_CHILD.0 | WS_VISIBLE.0;
@@ -109,7 +153,7 @@ pub fn pin_behind_icons(window: &tauri::WebviewWindow, rect: Rect) -> Result<(),
 }
 
 pub fn desktop_ready() -> bool {
-    desktop_layer().is_some()
+    desktop_layer(false).is_some()
 }
 
 
