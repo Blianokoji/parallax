@@ -1,4 +1,4 @@
-//! Wallpaper library: Wallhaven search and local files.
+//! Wallpaper library: online sources and local files.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ struct WhThumbs {
     original: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub items: Vec<Item>,
@@ -59,14 +59,19 @@ pub struct Page {
 }
 
 pub fn parse_wallhaven(json: &str) -> Result<Page, String> {
-    let r: WhResponse = serde_json::from_str(json).map_err(|e| format!("Unexpected Wallhaven response: {e}"))?;
+    let r: WhResponse =
+        serde_json::from_str(json).map_err(|e| format!("Unexpected Wallhaven response: {e}"))?;
     Ok(Page {
         last_page: r.meta.map_or(1, |m| m.last_page),
         items: r
             .data
             .into_iter()
             .map(|w| Item {
-                title: if w.category.is_empty() { format!("Wallhaven {}", w.id) } else { format!("{} · {}", capitalize(&w.category), w.id) },
+                title: if w.category.is_empty() {
+                    format!("Wallhaven {}", w.id)
+                } else {
+                    format!("{} · {}", capitalize(&w.category), w.id)
+                },
                 id: format!("wh-{}", w.id),
                 kind: Kind::Image,
                 thumb: w.thumbs.original,
@@ -82,19 +87,25 @@ pub fn parse_wallhaven(json: &str) -> Result<Page, String> {
 
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 pub fn wallhaven_url(query: &str, ratio: Option<&str>, page: u32) -> String {
     let mut u = url::Url::parse("https://wallhaven.cc/api/v1/search").expect("static url");
     {
         let mut q = u.query_pairs_mut();
-        q.append_pair("purity", "100").append_pair("categories", "110").append_pair("page", &page.max(1).to_string());
+        q.append_pair("purity", "100")
+            .append_pair("categories", "110")
+            .append_pair("page", &page.max(1).to_string());
         let query = query.trim();
         if query.is_empty() {
-            q.append_pair("sorting", "toplist").append_pair("topRange", "1y");
+            q.append_pair("sorting", "toplist")
+                .append_pair("topRange", "1y");
         } else {
-            q.append_pair("q", query).append_pair("sorting", "relevance");
+            q.append_pair("q", query)
+                .append_pair("sorting", "relevance");
         }
         if let Some(r) = ratio {
             q.append_pair("ratios", r);
@@ -103,14 +114,424 @@ pub fn wallhaven_url(query: &str, ratio: Option<&str>, page: u32) -> String {
     u.into()
 }
 
-/// Only allow downloads from Wallhaven's full-image host.
+const PAGE_SIZE: u32 = 24;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Wallhaven,
+    Wikimedia,
+    Cma,
+    Pixabay,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wallhaven => "Wallhaven",
+            Self::Wikimedia => "Wikimedia",
+            Self::Cma => "Cleveland Art",
+            Self::Pixabay => "Pixabay Video",
+        }
+    }
+
+    pub fn url(
+        self,
+        query: &str,
+        screen: (u32, u32),
+        match_ratio: bool,
+        page: u32,
+        key: Option<&str>,
+    ) -> Result<String, String> {
+        let query = query.trim();
+        let (width, height) = screen;
+        let offset = (u64::from(page.max(1)) - 1) * u64::from(PAGE_SIZE);
+        let endpoint = match self {
+            Self::Wallhaven => {
+                let ratio = match_ratio.then(|| crate::monitors::nearest_ratio(width, height).1);
+                return Ok(wallhaven_url(query, ratio, page));
+            }
+            Self::Wikimedia => "https://commons.wikimedia.org/w/api.php",
+            Self::Cma => "https://openaccess-api.clevelandart.org/api/artworks/",
+            Self::Pixabay => "https://pixabay.com/api/videos/",
+        };
+        let mut url = url::Url::parse(endpoint).expect("static URL");
+        {
+            let mut params = url.query_pairs_mut();
+            match self {
+                Self::Wikimedia => {
+                    let search = if query.is_empty() {
+                        r#"incategory:"Featured_pictures_on_Wikimedia_Commons""#
+                    } else {
+                        query
+                    };
+                    params.extend_pairs([
+                        ("action", "query"),
+                        ("format", "json"),
+                        ("generator", "search"),
+                        ("gsrnamespace", "6"),
+                        ("gsrlimit", &PAGE_SIZE.to_string()),
+                        ("gsroffset", &offset.to_string()),
+                        ("prop", "imageinfo"),
+                        ("iiprop", "url|size|mime"),
+                        ("iiurlwidth", "600"),
+                        (
+                            "gsrsearch",
+                            &format!("{search} filemime:image/jpeg filew:>1080 fileh:>1080"),
+                        ),
+                    ]);
+                }
+                Self::Cma => {
+                    params.extend_pairs([
+                        ("cc0", "1"),
+                        ("has_image", "1"),
+                        ("limit", &PAGE_SIZE.to_string()),
+                        ("skip", &offset.to_string()),
+                    ]);
+                    if !query.is_empty() {
+                        params.append_pair("q", query);
+                    }
+                }
+                Self::Pixabay => {
+                    let key = key.ok_or("Add a Pixabay API key to search videos.")?;
+                    params.extend_pairs([
+                        ("key", key),
+                        ("q", query),
+                        ("safesearch", "true"),
+                        ("per_page", &PAGE_SIZE.to_string()),
+                        ("page", &page.max(1).to_string()),
+                    ]);
+                    if match_ratio {
+                        params.extend_pairs([
+                            (
+                                "orientation",
+                                if height > width {
+                                    "vertical"
+                                } else {
+                                    "horizontal"
+                                },
+                            ),
+                            ("min_width", &width.to_string()),
+                            ("min_height", &height.to_string()),
+                        ]);
+                    }
+                }
+                Self::Wallhaven => unreachable!(),
+            }
+        }
+        Ok(url.into())
+    }
+
+    pub fn parse(self, json: &str) -> Result<Page, String> {
+        match self {
+            Self::Wallhaven => parse_wallhaven(json),
+            Self::Wikimedia => parse_wikimedia(json),
+            Self::Cma => parse_cma(json),
+            Self::Pixabay => parse_pixabay_videos(json),
+        }
+    }
+}
+
+// Keep thumbnail and original dimensions together so fallbacks use the same variant.
+#[derive(Deserialize)]
+struct Media {
+    url: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
+struct WikimediaImage {
+    #[serde(flatten)]
+    media: Media,
+    mime: String,
+    thumburl: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WikimediaFile {
+    pageid: u64,
+    title: String,
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    imageinfo: Vec<WikimediaImage>,
+}
+
+#[derive(Deserialize)]
+struct WikimediaQuery {
+    #[serde(default)]
+    pages: std::collections::BTreeMap<String, WikimediaFile>,
+}
+
+#[derive(Deserialize)]
+struct WikimediaContinuation {
+    gsroffset: u64,
+}
+
+#[derive(Deserialize)]
+struct WikimediaResponse {
+    query: Option<WikimediaQuery>,
+    #[serde(rename = "continue")]
+    continuation: Option<WikimediaContinuation>,
+    error: Option<serde_json::Value>,
+}
+
+pub fn parse_wikimedia(json: &str) -> Result<Page, String> {
+    let response: WikimediaResponse = parse(json, Source::Wikimedia)?;
+    if response.error.is_some() {
+        return Err("Wikimedia couldn't complete this search.".into());
+    }
+    let mut files: Vec<_> = response
+        .query
+        .into_iter()
+        .flat_map(|q| q.pages.into_values())
+        .collect();
+    files.sort_by_key(|file| file.index);
+    let items = files
+        .into_iter()
+        .filter_map(|file| {
+            let image = file.imageinfo.into_iter().next()?;
+            if !image.mime.starts_with("image/") {
+                return None;
+            }
+            let thumb = image
+                .thumburl
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| image.media.url.clone());
+            let title = file
+                .title
+                .strip_prefix("File:")
+                .unwrap_or(&file.title)
+                .to_owned();
+            Some(Item {
+                id: format!("wmc-{}", file.pageid),
+                kind: Kind::Image,
+                title,
+                thumb,
+                src: image.media.url,
+                width: image.media.width,
+                height: image.media.height,
+                origin: "wikimedia".into(),
+                score: None,
+            })
+        })
+        .collect();
+    let last_page = response.continuation.map_or(1, |c| {
+        u32::try_from(c.gsroffset / u64::from(PAGE_SIZE) + 1).unwrap_or(u32::MAX)
+    });
+    Ok(Page { items, last_page })
+}
+
+#[derive(Deserialize)]
+struct CmaImages {
+    web: Option<CmaMedia>,
+    print: Option<CmaMedia>,
+}
+
+#[derive(Deserialize)]
+struct CmaMedia {
+    url: String,
+    width: Option<CmaDimension>,
+    height: Option<CmaDimension>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CmaDimension {
+    Number(u32),
+    Text(String),
+}
+
+impl CmaDimension {
+    fn pixels(&self) -> Option<u32> {
+        match self {
+            Self::Number(value) => Some(*value),
+            Self::Text(value) => value.parse().ok(),
+        }
+        .filter(|&value| value > 0)
+    }
+}
+
+#[derive(Deserialize)]
+struct CmaArtwork {
+    id: u64,
+    title: String,
+    images: Option<CmaImages>,
+}
+
+#[derive(Deserialize)]
+struct CmaInfo {
+    total: u32,
+}
+
+#[derive(Deserialize)]
+struct CmaResponse {
+    data: Vec<CmaArtwork>,
+    info: CmaInfo,
+}
+
+pub fn parse_cma(json: &str) -> Result<Page, String> {
+    let response: CmaResponse = parse(json, Source::Cma)?;
+    let items = response
+        .data
+        .into_iter()
+        .filter_map(|artwork| {
+            let images = artwork.images?;
+            let web = images.web.filter(|image| !image.url.is_empty())?;
+            let thumb = web.url.clone();
+            let (src, width, height) = match images.print.filter(|image| !image.url.is_empty()) {
+                Some(print) => (
+                    print.url,
+                    print
+                        .width
+                        .as_ref()
+                        .and_then(CmaDimension::pixels)
+                        .or_else(|| web.width.as_ref()?.pixels()),
+                    print
+                        .height
+                        .as_ref()
+                        .and_then(CmaDimension::pixels)
+                        .or_else(|| web.height.as_ref()?.pixels()),
+                ),
+                None => (
+                    web.url,
+                    web.width.as_ref().and_then(CmaDimension::pixels),
+                    web.height.as_ref().and_then(CmaDimension::pixels),
+                ),
+            };
+            Some(Item {
+                id: format!("cma-{}", artwork.id),
+                kind: Kind::Image,
+                title: artwork.title,
+                thumb,
+                src,
+                width: width.unwrap_or_default(),
+                height: height.unwrap_or_default(),
+                origin: "cma".into(),
+                score: None,
+            })
+        })
+        .collect();
+    Ok(Page {
+        items,
+        last_page: response.info.total.div_ceil(PAGE_SIZE).max(1),
+    })
+}
+
+#[derive(Deserialize)]
+struct PixabayVariant {
+    #[serde(flatten)]
+    media: Media,
+    thumbnail: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PixabayVariants {
+    large: Option<PixabayVariant>,
+    medium: Option<PixabayVariant>,
+}
+
+#[derive(Deserialize)]
+struct PixabayHit {
+    id: u64,
+    #[serde(default)]
+    tags: String,
+    picture_id: Option<String>,
+    videos: PixabayVariants,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PixabayResponse {
+    hits: Vec<PixabayHit>,
+    total_hits: u32,
+}
+
+pub fn parse_pixabay_videos(json: &str) -> Result<Page, String> {
+    let response: PixabayResponse = parse(json, Source::Pixabay)?;
+    let items = response
+        .hits
+        .into_iter()
+        .filter_map(|hit| {
+            let video = hit
+                .videos
+                .large
+                .into_iter()
+                .chain(hit.videos.medium)
+                .find(|variant| !variant.media.url.is_empty())?;
+            let thumb = video
+                .thumbnail
+                .filter(|url| !url.is_empty())
+                .or_else(|| {
+                    hit.picture_id
+                        .map(|id| format!("https://i.vimeocdn.com/video/{id}_640x360.jpg"))
+                })
+                .unwrap_or_default();
+            let title = if hit.tags.is_empty() {
+                format!("Pixabay {}", hit.id)
+            } else {
+                hit.tags
+            };
+            Some(Item {
+                id: format!("pxv-{}", hit.id),
+                kind: Kind::Video,
+                title,
+                thumb,
+                src: video.media.url,
+                width: video.media.width,
+                height: video.media.height,
+                origin: "pixabay".into(),
+                score: None,
+            })
+        })
+        .collect();
+    Ok(Page {
+        items,
+        last_page: response.total_hits.div_ceil(PAGE_SIZE).max(1),
+    })
+}
+
+fn parse<'a, T: Deserialize<'a>>(json: &'a str, source: Source) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|e| format!("Unexpected {} response: {e}", source.name()))
+}
+
+fn is_media_host(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some(
+                "w.wallhaven.cc"
+                    | "th.wallhaven.cc"
+                    | "upload.wikimedia.org"
+                    | "openaccess-cdn.clevelandart.org"
+                    | "cdn.pixabay.com"
+                    | "pixabay.com"
+                    | "i.vimeocdn.com"
+            )
+        )
+}
+
 pub fn is_allowed_remote(src: &str) -> bool {
-    url::Url::parse(src).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("w.wallhaven.cc"))
+    url::Url::parse(src).is_ok_and(|url| is_media_host(&url))
+}
+
+pub fn is_allowed_redirect(url: &url::Url) -> bool {
+    is_media_host(url)
+        || (url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("wallhaven.cc" | "commons.wikimedia.org" | "openaccess-api.clevelandart.org")
+            ))
 }
 
 /// Ids become cache file names: ASCII alphanumerics, `-` and `_` only.
 pub fn is_safe_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn kind_for_path(path: &std::path::Path) -> Option<Kind> {
@@ -147,10 +568,112 @@ mod tests {
     }
 
     #[test]
+    fn parses_wikimedia_search_order_and_thumbnail_fallback() {
+        let page = parse_wikimedia(r#"{
+          "continue":{"gsroffset":48,"continue":"gsroffset||"},
+          "query":{"pages":{
+            "1":{"pageid":1,"title":"File:Second.jpg","index":2,"imageinfo":[
+              {"url":"https://upload.wikimedia.org/second.jpg","width":2000,"height":1200,"mime":"image/jpeg"}]},
+            "9":{"pageid":9,"title":"File:First.jpg","index":1,"imageinfo":[
+              {"url":"https://upload.wikimedia.org/first.jpg","thumburl":"https://upload.wikimedia.org/thumb/first.jpg","width":1200,"height":2400,"mime":"image/jpeg"}]},
+            "3":{"pageid":3,"title":"File:Video.webm","index":3,"imageinfo":[
+              {"url":"https://upload.wikimedia.org/video.webm","width":1920,"height":1080,"mime":"video/webm"}]}
+          }}
+        }"#).unwrap();
+        assert_eq!(page.last_page, 3);
+        assert_eq!(page.items.len(), 2);
+        let first = &page.items[0];
+        assert_eq!(first.id, "wmc-9");
+        assert_eq!(first.title, "First.jpg");
+        assert_eq!(first.kind, Kind::Image);
+        assert_eq!(first.origin, "wikimedia");
+        assert_eq!((first.width, first.height), (1200, 2400));
+        assert!(first.thumb.ends_with("/thumb/first.jpg"));
+        assert_eq!(page.items[1].thumb, page.items[1].src);
+    }
+
+    #[test]
+    fn parses_cma_print_and_web_dimensions() {
+        let page = parse_cma(r#"{
+          "info":{"total":25},
+          "data":[
+            {"id":10,"title":"Print","images":{
+              "web":{"url":"https://openaccess-cdn.clevelandart.org/web.jpg","width":640,"height":480},
+              "print":{"url":"https://openaccess-cdn.clevelandart.org/print.jpg","width":"2560","height":"1920"}}},
+            {"id":11,"title":"Web","images":{
+              "web":{"url":"https://openaccess-cdn.clevelandart.org/web.jpg","width":640,"height":480}}},
+            {"id":12,"title":"No image","images":null}
+          ]
+        }"#).unwrap();
+        assert_eq!(page.last_page, 2);
+        assert_eq!(page.items.len(), 2);
+        let print = &page.items[0];
+        assert_eq!(print.id, "cma-10");
+        assert_eq!(print.origin, "cma");
+        assert_eq!(print.kind, Kind::Image);
+        assert!(print.thumb.ends_with("/web.jpg"));
+        assert!(print.src.ends_with("/print.jpg"));
+        assert_eq!((print.width, print.height), (2560, 1920));
+        let web = &page.items[1];
+        assert_eq!(web.src, web.thumb);
+        assert_eq!((web.width, web.height), (640, 480));
+    }
+
+    #[test]
+    fn parses_pixabay_variant_and_both_thumbnail_formats() {
+        let page = parse_pixabay_videos(r#"{
+          "totalHits":49,"hits":[
+            {"id":20,"tags":"water","videos":{
+              "large":{"url":"https://cdn.pixabay.com/large.mp4","width":2160,"height":3840,"thumbnail":"https://cdn.pixabay.com/poster.jpg"},
+              "medium":{"url":"https://cdn.pixabay.com/medium.mp4","width":1080,"height":1920}}},
+            {"id":21,"picture_id":"567", "videos":{
+              "large":{"url":"","width":0,"height":0},
+              "medium":{"url":"https://cdn.pixabay.com/medium.mp4","width":1920,"height":1080}}}
+          ]
+        }"#).unwrap();
+        assert_eq!(page.last_page, 3);
+        let large = &page.items[0];
+        assert_eq!(large.id, "pxv-20");
+        assert_eq!(large.kind, Kind::Video);
+        assert_eq!(large.origin, "pixabay");
+        assert_eq!((large.width, large.height), (2160, 3840));
+        assert!(large.src.ends_with("/large.mp4"));
+        assert!(large.thumb.ends_with("/poster.jpg"));
+        let medium = &page.items[1];
+        assert!(medium.src.ends_with("/medium.mp4"));
+        assert_eq!(medium.thumb, "https://i.vimeocdn.com/video/567_640x360.jpg");
+    }
+
+    #[test]
     fn remote_allowlist() {
-        assert!(is_allowed_remote("https://w.wallhaven.cc/full/21/x.jpg"));
+        for host in [
+            "w.wallhaven.cc",
+            "th.wallhaven.cc",
+            "upload.wikimedia.org",
+            "openaccess-cdn.clevelandart.org",
+            "cdn.pixabay.com",
+            "pixabay.com",
+            "i.vimeocdn.com",
+        ] {
+            assert!(is_allowed_remote(&format!("https://{host}/media")));
+            assert!(!is_allowed_remote(&format!("http://{host}/media")));
+            assert!(!is_allowed_remote(&format!(
+                "https://{host}.evil.com/media"
+            )));
+        }
+        for host in [
+            "wallhaven.cc",
+            "commons.wikimedia.org",
+            "openaccess-api.clevelandart.org",
+        ] {
+            let url = format!("https://{host}/api");
+            assert!(!is_allowed_remote(&url));
+            assert!(is_allowed_redirect(&url::Url::parse(&url).unwrap()));
+        }
+        assert!(!is_allowed_remote(
+            "https://upload.wikimedia.org@evil.example/x.jpg"
+        ));
         assert!(!is_allowed_remote("https://evil.example/x.jpg"));
-        assert!(!is_allowed_remote("http://w.wallhaven.cc/x.jpg"));
     }
 
     #[test]

@@ -7,7 +7,8 @@ mod monitors;
 mod suggest;
 
 use config::{Assignment, Fit, Store};
-use library::{Item, Kind, Page};
+use library::{Item, Kind, Page, Source};
+use tokio::io::AsyncWriteExt;
 use monitors::Monitor;
 use tauri_plugin_dialog::DialogExt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 struct AppState {
     store: Mutex<Store>,
     http: reqwest::Client,
+    pixabay_searches: Mutex<BTreeMap<String, (Instant, Page)>>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -44,21 +46,78 @@ fn get_monitors(app: AppHandle) -> CmdResult<Vec<Monitor>> {
 
 #[tauri::command]
 async fn search_wallhaven(state: State<'_, AppState>, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
-    let ratio = match_ratio.then(|| monitors::nearest_ratio(width, height).1);
-    let url = library::wallhaven_url(&query, ratio, page);
-    let resp = state
-        .http
-        .get(&url)
-        .send()
-        .await
-        .map_err(|_| "Couldn't reach Wallhaven. Check your connection and try again.".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Wallhaven returned {}. Try again in a moment.", resp.status()));
+    search_online(state, Source::Wallhaven, query, width, height, match_ratio, page).await
+}
+
+#[tauri::command]
+async fn search_online(state: State<'_, AppState>, source: Source, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
+    let key = if matches!(source, Source::Pixabay) {
+        lock(&state).data.pixabay_api_key.clone()
+    } else {
+        None
+    };
+    let url = source.url(&query, (width, height), match_ratio, page, key.as_deref())?;
+    let cached = if key.is_some() {
+        let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|_, (fetched, _)| fetched.elapsed() < Duration::from_secs(24 * 60 * 60));
+        cache.get(&url).map(|(_, results)| results.clone())
+    } else {
+        None
+    };
+    let mut results = match cached {
+        Some(results) => results,
+        None => {
+            let results = fetch_page(&state.http, source, &url).await?;
+            let store = lock(&state);
+            if key.is_some() && store.data.pixabay_api_key == key {
+                let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
+                cache.insert(url, (Instant::now(), results.clone()));
+            }
+            results
+        }
+    };
+    if !matches!(source, Source::Wallhaven) {
+        results.items.retain(|item| library::is_allowed_remote(&item.src));
+        if match_ratio && width > 0 && height > 0 {
+            let ratio = f64::from(width) / f64::from(height);
+            results.items.retain(|item| {
+                let item_ratio = f64::from(item.width) / f64::from(item.height);
+                (item_ratio / ratio).ln().abs() < 0.12
+            });
+        }
     }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let mut page = library::parse_wallhaven(&body)?;
-    page.items = with_scores(page.items, width, height);
-    Ok(page)
+    results.items = with_scores(results.items, width, height);
+    Ok(results)
+}
+
+async fn fetch_page(http: &reqwest::Client, source: Source, url: &str) -> CmdResult<Page> {
+    let name = source.name();
+    let resp = http.get(url).send().await
+        .map_err(|_| format!("Couldn't reach {name}. Check your connection and try again."))?;
+    if !resp.status().is_success() {
+        return Err(format!("{name} returned {}. Check your settings and try again.", resp.status()));
+    }
+    // Reqwest errors may contain the Pixabay API key in the request URL.
+    let body = resp.text().await.map_err(|_| format!("Couldn't read the response from {name}."))?;
+    source.parse(&body)
+}
+
+#[tauri::command]
+fn get_pixabay_key(state: State<'_, AppState>) -> bool {
+    lock(&state).data.pixabay_api_key.is_some()
+}
+
+#[tauri::command]
+fn set_pixabay_key(state: State<'_, AppState>, key: String) -> CmdResult<()> {
+    let key = key.trim();
+    let mut store = lock(&state);
+    let previous = std::mem::replace(&mut store.data.pixabay_api_key, (!key.is_empty()).then(|| key.to_owned()));
+    if let Err(error) = store.save() {
+        store.data.pixabay_api_key = previous;
+        return Err(error);
+    }
+    state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    Ok(())
 }
 
 #[tauri::command]
@@ -168,47 +227,79 @@ fn desktop_status() -> bool {
 /// Local items must be ones the user imported (or already assigned); the
 /// webview can't point the engine at arbitrary files.
 fn check_known_local(state: &AppState, item: &Item) -> CmdResult<()> {
-    if item.origin != "local" {
-        return Ok(());
+    match (item.origin.as_str(), item.kind) {
+        ("local", Kind::Image | Kind::Video) => {}
+        ("builtin", Kind::Scene)
+        | ("wallhaven" | "wikimedia" | "cma", Kind::Image)
+        | ("pixabay", Kind::Video) => return Ok(()),
+        _ => return Err("Invalid wallpaper source.".into()),
     }
     let store = lock(state);
     let known = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.src == item.src);
     if known { Ok(()) } else { Err("That file isn't in your library. Import it first.".into()) }
 }
 
-async fn resolve_image(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
-    if item.origin != "wallhaven" {
-        let p = PathBuf::from(&item.src);
-        return if p.is_file() { Ok(p) } else { Err(format!("“{}” was moved or deleted.", item.title)) };
-    }
+async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
     if !library::is_allowed_remote(&item.src) {
         return Err("Refusing to download from an unknown host.".into());
     }
     if !library::is_safe_id(&item.id) {
         return Err("Invalid wallpaper id.".into());
     }
-    let ext = Path::new(&item.src).extension().and_then(|e| e.to_str()).filter(|e| matches!(*e, "jpg" | "jpeg" | "png")).unwrap_or("jpg");
+    let url = url::Url::parse(&item.src).map_err(|e| e.to_string())?;
+    let ext = Path::new(url.path()).extension().and_then(|e| e.to_str())
+        .unwrap_or_default().to_ascii_lowercase();
+    match (item.kind, ext.as_str()) {
+        (Kind::Image, "jpg" | "jpeg" | "png" | "webp") | (Kind::Video, "mp4") => {}
+        _ => return Err("Unsupported wallpaper file extension.".into()),
+    }
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("wallpapers");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("{}.{ext}", item.id));
-    if file.is_file() {
-        return Ok(file);
+    if !file.is_file() {
+        // Serialize writes so restore and interactive apply share the same download.
+        static CACHE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _write = CACHE_WRITE.lock().await;
+        if !file.is_file() {
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+            let mut resp = http.get(url).send().await
+                .map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
+            if !resp.status().is_success() || !library::is_allowed_remote(resp.url().as_str()) {
+                return Err(format!("Download failed ({}).", resp.status()));
+            }
+            let tmp = file.with_extension(format!("{ext}.part"));
+            let result = async {
+                let mut output = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+                while let Some(chunk) = resp.chunk().await.map_err(|_| "Wallpaper download interrupted.".to_string())? {
+                    output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                }
+                output.flush().await.map_err(|e| e.to_string())?;
+                drop(output);
+                tokio::fs::rename(&tmp, &file).await.map_err(|e| e.to_string())
+            }.await;
+            if result.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            result?;
+        }
     }
-    let resp = http.get(&item.src).send().await.map_err(|_| "Download failed. Check your connection and try again.".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Download failed ({}).", resp.status()));
+    if item.kind == Kind::Video {
+        app.asset_protocol_scope().allow_file(&file).map_err(|e| e.to_string())?;
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    // A startup restore and an interactive apply can download the same image.
-    static CACHE_WRITE: Mutex<()> = Mutex::new(());
-    let _write = CACHE_WRITE.lock().unwrap_or_else(|p| p.into_inner());
-    if file.is_file() {
-        return Ok(file);
-    }
-    let tmp = file.with_extension("part");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     Ok(file)
+}
+
+async fn resolve_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<Option<PathBuf>> {
+    match (item.origin.as_str(), item.kind) {
+        ("wallhaven" | "wikimedia" | "cma", Kind::Image) | ("pixabay", Kind::Video) => {
+            resolve_remote_media(app, http, item).await.map(Some)
+        }
+        ("local", Kind::Image) => {
+            let path = PathBuf::from(&item.src);
+            if path.is_file() { Ok(Some(path)) } else { Err(format!("Wallpaper was moved or deleted: {}", item.title)) }
+        }
+        ("local", Kind::Video) | ("builtin", Kind::Scene) => Ok(None),
+        _ => Err("Invalid wallpaper source.".into()),
+    }
 }
 
 fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
@@ -218,15 +309,11 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
     check_known_local(&state, &item)?;
-    let resolved_image = if item.kind == Kind::Image {
-        Some(resolve_image(&app, &state.http, &item).await?)
-    } else {
-        None
-    };
+    let resolved = resolve_media(&app, &state.http, &item).await?;
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
-    apply_wallpaper(&app, &mon, &item, fit, resolved_image).await?;
+    apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
     let mut store = lock(&state);
     store.data.assignments.insert(monitor_id, Assignment { item, fit });
     // Save the wallpaper before attempting optional OS login registration.
@@ -247,14 +334,22 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
     Ok(())
 }
 
-async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, image: Option<PathBuf>) -> CmdResult<()> {
-    if let Some(path) = image {
-        let rect = live::rect_of(mon);
-        tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
-        live::close(app, &mon.id);
-        Ok(())
-    } else {
-        live::open(app, mon, item, fit).await
+async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, resolved: Option<PathBuf>) -> CmdResult<()> {
+    match (item.kind, resolved) {
+        (Kind::Image, Some(path)) => {
+            let rect = live::rect_of(mon);
+            tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path))
+                .await.map_err(|e| e.to_string())??;
+            live::close(app, &mon.id);
+            Ok(())
+        }
+        (Kind::Video, Some(path)) => {
+            let mut cached = item.clone();
+            cached.src = path.to_string_lossy().into_owned();
+            live::open(app, mon, &cached, fit).await
+        }
+        (_, None) => live::open(app, mon, item, fit).await,
+        _ => Err("Invalid wallpaper media.".into()),
     }
 }
 
@@ -316,14 +411,10 @@ async fn restore_wallpapers(app: &AppHandle) {
                             continue;
                         }
                         let result = async {
-                            let image = if assignment.item.kind == Kind::Image {
-                                let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(5));
-                                Some(tokio::time::timeout(budget, resolve_image(app, &state.http, &assignment.item))
-                                    .await.map_err(|_| "Image resolution timed out".to_string())??)
-                            } else {
-                                None
-                            };
-                            apply_wallpaper(app, monitor, &assignment.item, assignment.fit, image).await
+                            let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(5));
+                            let resolved = tokio::time::timeout(budget, resolve_media(app, &state.http, &assignment.item))
+                                .await.map_err(|_| "Wallpaper resolution timed out".to_string())??;
+                            apply_wallpaper(app, monitor, &assignment.item, assignment.fit, resolved).await
                         }.await;
                         match result {
                             Ok(()) => {
@@ -422,15 +513,15 @@ pub fn run() {
             }
             // Re-check every redirect hop against the host allowlist.
             let redirect = reqwest::redirect::Policy::custom(|attempt| {
-                let ok = attempt.url().scheme() == "https" && matches!(attempt.url().host_str(), Some("wallhaven.cc" | "w.wallhaven.cc"));
+                let ok = library::is_allowed_redirect(attempt.url());
                 if ok && attempt.previous().len() < 5 { attempt.follow() } else { attempt.stop() }
             });
             let http = reqwest::Client::builder()
-                .user_agent("Parallax/0.1 (wallpaper engine)")
+                .user_agent("Parallax/0.1 (https://github.com/Blianokoji/parallax; multi-monitor wallpaper engine)")
                 .timeout(std::time::Duration::from_secs(30))
                 .redirect(redirect)
                 .build()?;
-            app.manage(AppState { store: Mutex::new(store), http });
+            app.manage(AppState { store: Mutex::new(store), http, pixabay_searches: Mutex::default() });
             app.manage(live::LiveWindows::default());
             setup_tray(app.handle())?;
             if !std::env::args().any(|arg| arg == "--autostart") {
@@ -451,7 +542,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
         .run(tauri::generate_context!())
         .expect("error while running Parallax");
 }

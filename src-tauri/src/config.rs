@@ -39,6 +39,8 @@ pub struct Config {
     #[serde(default)]
     pub autostart_initialized: bool,
     #[serde(default)]
+    pub pixabay_api_key: Option<String>,
+    #[serde(default)]
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,

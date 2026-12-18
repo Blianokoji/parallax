@@ -1,6 +1,6 @@
 // Browser-only fixture so the UI can be designed and checked with `npm run dev`
 // outside Tauri. Never used inside the app (see `inTauri` in api.ts).
-import type { Assignment, Fit, Item, Monitor, Page } from "./api";
+import type { Assignment, Fit, Item, Monitor, OnlineSource, Page } from "./api";
 
 function art(w: number, h: number, hue: number): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">
@@ -36,29 +36,33 @@ const assignments: Record<string, Assignment> = {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+let pixabayConfigured = false;
 let autostart = false;
 let autostartInitialized = false;
 
 export const mockApi = {
   monitors: async () => monitors,
-  async searchWallhaven(query: string, width: number, height: number, matchRatio: boolean, page: number): Promise<Page> {
+  async searchOnline(source: OnlineSource, query: string, width: number, height: number, matchRatio: boolean, page: number): Promise<Page> {
     await wait(350);
+    if (source === "pixabay" && !pixabayConfigured) throw new Error("Add a Pixabay API key to search videos.");
     const want = width / height;
     const items: Item[] = SIZES.map(([w, h], i) => ({ w, h, i }))
       .filter(({ w, h }) => !matchRatio || Math.abs(Math.log(w / h / want)) < 0.12)
       .map(({ w, h, i }) => ({
-        id: `wh-mock${page}${i}`,
-        kind: "image" as const,
-        title: `${query || "Toplist"} · sample ${i + 1}`,
+        id: `${source}-mock${page}${i}`,
+        kind: source === "pixabay" ? "video" : "image",
+        title: `${query || source} · sample ${i + 1}`,
         thumb: art(w, h, (i * 47 + page * 90) % 360),
         src: art(w, h, (i * 47 + page * 90) % 360),
         width: w,
         height: h,
-        origin: "wallhaven" as const,
+        origin: source,
         score: score(w, h, width, height),
       }));
     return { items: [...items, ...items.map((it) => ({ ...it, id: it.id + "b" }))], lastPage: 3 };
   },
+  getPixabayKey: async () => pixabayConfigured,
+  setPixabayKey: async (key: string) => { pixabayConfigured = Boolean(key.trim()); },
   local: async (width: number, height: number) =>
     [[1920, 1080], [1080, 1920]].map(([w, h], i) => ({
       id: `local-${i}`, kind: "image" as const, title: `Photo ${i + 1}`, thumb: art(w, h, 200 + i * 60), src: art(w, h, 200 + i * 60), width: w, height: h, origin: "local" as const, score: score(w, h, width, height),
