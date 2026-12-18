@@ -144,8 +144,12 @@ fn get_recent(state: State<'_, AppState>, width: u32, height: u32) -> Vec<Recent
 #[tauri::command]
 fn remove_recent(app: AppHandle, state: State<'_, AppState>, applied_at: u64, item_id: String, monitor_id: String) -> CmdResult<()> {
     let mut store = lock(&state);
+    let previous = store.data.recent.clone();
     store.data.recent.retain(|e| !(e.applied_at == applied_at && e.item.id == item_id && e.monitor_id == monitor_id));
-    store.save()?;
+    if let Err(e) = store.save() {
+        store.data.recent = previous;
+        return Err(e);
+    }
     drop(store);
     let _ = app.emit("recent-changed", ());
     Ok(())
@@ -154,8 +158,11 @@ fn remove_recent(app: AppHandle, state: State<'_, AppState>, applied_at: u64, it
 #[tauri::command]
 fn clear_recent(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     let mut store = lock(&state);
-    store.data.recent.clear();
-    store.save()?;
+    let previous = std::mem::take(&mut store.data.recent);
+    if let Err(e) = store.save() {
+        store.data.recent = previous;
+        return Err(e);
+    }
     drop(store);
     let _ = app.emit("recent-changed", ());
     Ok(())
@@ -213,34 +220,58 @@ fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
 
-/// Local items must be ones the user imported, assigned or applied before; the
-/// webview can't point the engine at arbitrary files. A known file that has
-/// since been moved or deleted fails with a clear message.
-fn check_known_local(state: &AppState, item: &Item) -> CmdResult<()> {
-    if item.origin != "local" {
-        return Ok(());
+/// Event fired whenever the applied wallpaper set changes (apply, clear, restore).
+const WALLPAPER_CHANGED: &str = "wallpaper://changed";
+
+/// The webview is untrusted: every item is checked against its claimed
+/// `(origin, kind)` before the engine touches it, and local files must match a
+/// record already in the library, assignments or history. Returns the item to
+/// use: for local files, the stored record rather than the caller's copy.
+fn authorize_in(data: &config::Config, item: &Item) -> CmdResult<Item> {
+    match item.origin.as_str() {
+        "builtin" if item.kind == Kind::Scene => Ok(item.clone()),
+        "builtin" => Err("Built-in wallpapers must be live scenes.".into()),
+        "wallhaven" => {
+            if item.kind != Kind::Image {
+                return Err("Wallhaven wallpapers must be images.".into());
+            }
+            if !library::is_allowed_remote(&item.src) {
+                return Err("Refusing to download from an unknown host.".into());
+            }
+            if !library::is_safe_id(&item.id) {
+                return Err("Invalid wallpaper id.".into());
+            }
+            Ok(item.clone())
+        }
+        "local" => {
+            let known = data
+                .local
+                .iter()
+                .chain(data.assignments.values().map(|a| &a.item))
+                .chain(data.recent.iter().map(|r| &r.item))
+                .find(|i| i.origin == "local" && i.kind == item.kind && i.src == item.src)
+                .ok_or("That file isn't in your library. Import it first.")?;
+            if !Path::new(&known.src).is_file() {
+                return Err(format!("“{}” was moved or deleted.", known.title));
+            }
+            Ok(known.clone())
+        }
+        _ => Err("Unsupported wallpaper source.".into()),
     }
-    let store = lock(state);
-    let known = store
-        .data
-        .local
-        .iter()
-        .chain(store.data.assignments.values().map(|a| &a.item))
-        .chain(store.data.recent.iter().map(|r| &r.item))
-        .any(|i| i.src == item.src);
-    if !known {
-        return Err("That file isn't in your library. Import it first.".into());
-    }
-    if !Path::new(&item.src).is_file() {
-        return Err(format!("“{}” was moved or deleted.", item.title));
-    }
-    Ok(())
+}
+
+fn authorize_item(state: &AppState, item: &Item) -> CmdResult<Item> {
+    authorize_in(&lock(state).data, item)
 }
 
 async fn resolve_image(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
-    if item.origin != "wallhaven" {
-        let p = PathBuf::from(&item.src);
-        return if p.is_file() { Ok(p) } else { Err(format!("“{}” was moved or deleted.", item.title)) };
+    match item.origin.as_str() {
+        "local" => {
+            let p = PathBuf::from(&item.src);
+            return if p.is_file() { Ok(p) } else { Err(format!("“{}” was moved or deleted.", item.title)) };
+        }
+        "wallhaven" => {}
+        _ => return Err("Unsupported wallpaper source.".into()),
     }
     if !library::is_allowed_remote(&item.src) {
         return Err("Refusing to download from an unknown host.".into());
@@ -278,7 +309,7 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
-    check_known_local(&state, &item)?;
+    let item = authorize_item(&state, &item)?;
     let resolved_image = if item.kind == Kind::Image {
         Some(resolve_image(&app, &state.http, &item).await?)
     } else {
@@ -300,6 +331,7 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
     store.save()?;
     let _ = app.emit("assignments-changed", ());
     let _ = app.emit("recent-changed", ());
+    let _ = app.emit(WALLPAPER_CHANGED, ());
     if !store.data.autostart_initialized {
         match change_autostart(&app, true) {
             Ok(()) => {
@@ -337,6 +369,7 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -
     store.save()?;
     drop(store);
     let _ = app.emit("assignments-changed", ());
+    let _ = app.emit(WALLPAPER_CHANGED, ());
     Ok(())
 }
 
@@ -365,6 +398,7 @@ async fn restore_wallpapers(app: &AppHandle) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut delay = Duration::from_millis(500);
     let mut restored = BTreeSet::new();
+    let mut announced = 0;
     logging::log("Restoring saved wallpapers");
     loop {
         if !cfg!(windows) || desktop::desktop_ready() {
@@ -404,6 +438,10 @@ async fn restore_wallpapers(app: &AppHandle) {
                             }
                             Err(e) => logging::log(&format!("Restore {}: {e}", monitor.name)),
                         }
+                    }
+                    if restored.len() > announced {
+                        announced = restored.len();
+                        let _ = app.emit(WALLPAPER_CHANGED, ());
                     }
                     if assignments.keys().all(|id| restored.contains(id)) {
                         return;
@@ -527,4 +565,73 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear, get_recent, remove_recent, clear_recent])
         .run(tauri::generate_context!())
         .expect("error while running Parallax");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(origin: &str, kind: Kind, id: &str, src: &str) -> Item {
+        Item { id: id.into(), kind, title: id.into(), thumb: src.into(), src: src.into(), width: 0, height: 0, origin: origin.into(), score: None }
+    }
+
+    fn temp_file(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!("parallax-authz-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn rejects_forged_non_local_origin_with_filesystem_path() {
+        let path = temp_file("forged.png");
+        let data = config::Config::default();
+        for origin in ["", "remote", "Local", "file", "wallhaven2"] {
+            let err = authorize_in(&data, &item(origin, Kind::Image, "x", &path)).unwrap_err();
+            assert_eq!(err, "Unsupported wallpaper source.", "origin {origin:?}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn builtin_allows_only_scenes() {
+        let data = config::Config::default();
+        assert!(authorize_in(&data, &item("builtin", Kind::Scene, "scene-aurora", "aurora")).is_ok());
+        assert!(authorize_in(&data, &item("builtin", Kind::Image, "x", "C:/Windows/x.png")).is_err());
+        assert!(authorize_in(&data, &item("builtin", Kind::Video, "x", "C:/Windows/x.mp4")).is_err());
+    }
+
+    #[test]
+    fn wallhaven_requires_image_allowed_host_and_safe_id() {
+        let data = config::Config::default();
+        let ok = item("wallhaven", Kind::Image, "wh-abc123", "https://w.wallhaven.cc/full/ab/x.jpg");
+        assert!(authorize_in(&data, &ok).is_ok());
+        assert!(authorize_in(&data, &Item { kind: Kind::Video, ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { src: "C:/Windows/x.png".into(), ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { src: "https://evil.example/x.jpg".into(), ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { id: r"..\..\evil".into(), ..ok }).is_err());
+    }
+
+    #[test]
+    fn local_must_match_stored_record_and_kind() {
+        let path = temp_file("known.png");
+        let mut stored = item("local", Kind::Image, "local-0", &path);
+        stored.title = "Stored title".into();
+        let data = config::Config { local: vec![stored], ..Default::default() };
+
+        let forged = Item { title: "Forged title".into(), width: 9, ..item("local", Kind::Image, "local-99", &path) };
+        let trusted = authorize_in(&data, &forged).unwrap();
+        assert_eq!((trusted.id.as_str(), trusted.title.as_str(), trusted.width), ("local-0", "Stored title", 0));
+
+        assert!(authorize_in(&data, &item("local", Kind::Video, "local-0", &path)).is_err());
+        assert!(authorize_in(&data, &item("local", Kind::Image, "local-1", "C:/Windows/system.ini")).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_rejects_known_file_that_was_deleted() {
+        let path = temp_file("gone.png");
+        let data = config::Config { local: vec![item("local", Kind::Image, "local-0", &path)], ..Default::default() };
+        std::fs::remove_file(&path).unwrap();
+        assert!(authorize_in(&data, &item("local", Kind::Image, "local-0", &path)).unwrap_err().contains("moved or deleted"));
+    }
 }

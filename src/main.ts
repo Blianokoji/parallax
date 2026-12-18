@@ -304,9 +304,13 @@ function renderGrid() {
   for (const [idx, item] of items.entries()) {
     const entry = state.tab === "recent" ? state.recent[idx] : null;
     const ar = item.kind === "scene" || !item.width ? (m ? m.width / m.height : 16 / 9) : item.width / item.height;
+    const slot = document.createElement("div");
+    slot.className = "card-slot";
+    slot.style.setProperty("--ar", String(ar));
     const card = document.createElement("button");
+    card.type = "button";
     card.className = `card${state.preview?.id === item.id ? " is-previewing" : ""}`;
-    card.style.setProperty("--ar", String(ar));
+    card.dataset.cardId = item.id;
     card.setAttribute("aria-pressed", String(state.preview?.id === item.id));
     card.setAttribute("aria-label", `${item.title}${item.width ? `, ${item.width} by ${item.height}` : ""}${item.score != null ? `, ${pct(item.score)} fit` : ""}${entry ? `, used on ${displayName({ name: entry.monitorName })} ${ago(entry.appliedAt)}${entry.missing ? ", file moved" : ""}` : ""}. Enter to preview, Shift+Enter to apply.`);
     if (entry?.missing) card.classList.add("is-missing");
@@ -318,25 +322,24 @@ function renderGrid() {
     card.insertAdjacentHTML(
       "beforeend",
       `<span class="card-foot${entry ? " two" : ""}"><span class="row">${kindIcon}<span class="mono">${fit}</span>${item.width ? `<span class="mono dim res">${item.width}×${item.height}</span>` : ""}</span>${entry ? `<span class="row mono dim">${esc(displayName({ name: entry.monitorName }))} · ${ago(entry.appliedAt)}</span>` : ""}</span>
-       ${entry?.missing ? '<span class="card-badge">File moved</span>' : ""}
-       ${entry ? `<span class="card-x" role="button" tabindex="-1" data-remove-recent title="Remove from history" aria-label="Remove ${esc(item.title)} from history">${icon("x", "icon tiny")}</span>` : ""}
-       ${item.origin === "local" && !entry ? `<span class="card-x" role="button" tabindex="-1" data-remove="${esc(item.id)}" title="Remove from library" aria-label="Remove ${esc(item.title)} from library">${icon("x", "icon tiny")}</span>` : ""}`,
+       ${entry?.missing ? '<span class="card-badge">File moved</span>' : ""}`,
     );
+    slot.append(card);
+    if (entry || item.origin === "local") {
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "card-x";
+      const where = entry ? "history" : "library";
+      x.title = `Remove from ${where}`;
+      x.setAttribute("aria-label", `Remove ${item.title} from ${where}`);
+      x.innerHTML = icon("x", "icon tiny");
+      x.addEventListener("click", () => (entry ? removeRecent(entry) : removeLocal(item.id)));
+      slot.append(x);
+    }
     const adopt = () => {
       if (entry && item.kind !== "scene") state.fit = entry.fit;
     };
-    card.addEventListener("click", (e) => {
-      const target = e.target as HTMLElement;
-      if (target.closest("[data-remove]")) {
-        e.stopPropagation();
-        removeLocal(item.id);
-        return;
-      }
-      if (entry && target.closest("[data-remove-recent]")) {
-        e.stopPropagation();
-        removeRecent(entry);
-        return;
-      }
+    card.addEventListener("click", () => {
       adopt();
       setPreview(item);
     });
@@ -353,9 +356,9 @@ function renderGrid() {
     });
     if (item.kind === "video" && !item.width) {
       const v = card.querySelector("video");
-      v?.addEventListener("loadedmetadata", () => card.style.setProperty("--ar", String(v.videoWidth / v.videoHeight)), { once: true });
+      v?.addEventListener("loadedmetadata", () => slot.style.setProperty("--ar", String(v.videoWidth / v.videoHeight)), { once: true });
     }
-    grid.append(card);
+    grid.append(slot);
   }
   if (state.tab === "wallhaven" && state.page < state.lastPage) {
     const more = document.createElement("div");
@@ -512,8 +515,17 @@ function setPreview(item: Item) {
   state.preview = state.preview?.id === item.id ? null : item;
   state.status = null;
   renderMap();
-  renderGrid();
+  syncGridPreviewState();
   renderInspector();
+}
+
+/** Toggle the preview ring in place; rebuilding the grid would drop focus and break double-click. */
+function syncGridPreviewState() {
+  document.querySelectorAll<HTMLElement>("#grid .card[data-card-id]").forEach((card) => {
+    const on = card.dataset.cardId === state.preview?.id;
+    card.classList.toggle("is-previewing", on);
+    card.setAttribute("aria-pressed", String(on));
+  });
 }
 
 let searchSeq = 0;
@@ -549,11 +561,13 @@ async function loadLocal() {
   if (state.selected === m.id) state.local = items; // scores are per display
 }
 
+let recentSeq = 0;
 async function loadRecent() {
   const m = selectedMonitor();
   if (!m) return;
+  const seq = ++recentSeq;
   const entries = await api.recent(m.width, m.height);
-  if (state.selected === m.id) state.recent = entries; // scores are per display
+  if (seq === recentSeq && state.selected === m.id) state.recent = entries; // newest request wins; scores are per display
 }
 
 async function refreshRecent() {
@@ -736,6 +750,16 @@ async function initAutostart() {
         await loadMonitors(true);
       });
       await listen("recent-changed", () => void refreshRecent());
+      await listen("wallpaper://changed", async () => {
+        try {
+          state.assignments = await api.assignments();
+        } catch (e) {
+          setStatus("err", errorText(e));
+        }
+        renderMap();
+        renderInspector();
+        await refreshRecent();
+      });
     }
     [state.assignments, state.desktopReady] = await Promise.all([api.assignments(), api.desktopReady()]);
   } catch (e) {

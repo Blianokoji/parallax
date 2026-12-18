@@ -183,6 +183,8 @@ p { margin: 0; }
   background: #0a0c0e; border: 0; border-radius: var(--r); overflow: hidden;
   outline-offset: 2px; flex: none;
 }
+.card-slot { position: relative; height: var(--card-h); aspect-ratio: var(--ar); max-width: 100%; flex: none; }
+.card-slot > .card { width: 100%; height: 100%; aspect-ratio: auto; }
 .card .media { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.5s var(--ease); }
 .card:hover .media { transform: scale(1.03); }
 .card::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.06); pointer-events: none; }
@@ -200,10 +202,10 @@ p { margin: 0; }
 }
 .card-foot .mono { font-size: 11px; }
 .card-x {
-  position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 22px; height: 22px;
-  background: rgb(10 12 14 / 0.82); border-radius: 2px; color: var(--ink-2); opacity: 0; transition: opacity 0.15s;
+  position: absolute; top: 6px; right: 6px; z-index: 1; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0;
+  background: rgb(10 12 14 / 0.82); border-radius: 2px; color: var(--ink-2); opacity: 0; transition: opacity 0.15s; cursor: pointer;
 }
-.card:hover .card-x, .card:focus-visible .card-x { opacity: 1; }
+.card-slot:hover .card-x, .card-slot:focus-within .card-x { opacity: 1; }
 .card-x:hover { color: var(--ink); }
 .skeleton { background: linear-gradient(100deg, var(--raise) 30%, #20252c 50%, var(--raise) 70%) 0 0 / 300% 100%; animation: shimmer 1.4s linear infinite; }
 @keyframes shimmer { to { background-position: -300% 0; } }
