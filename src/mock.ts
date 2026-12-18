@@ -71,4 +71,5 @@ export const mockApi = {
     delete assignments[monitorId];
   },
   importFiles: async () => [] as Item[],
+  mediaBase: async () => "",
 };

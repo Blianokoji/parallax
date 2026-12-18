@@ -1,7 +1,8 @@
 //! Live wallpaper windows: one borderless webview per monitor, pinned behind icons.
 use crate::config::Fit;
 use crate::desktop::{self, Rect};
-use crate::library::{Item, Kind};
+use crate::library::{is_safe_id, Item, Kind};
+use crate::media::Media;
 use crate::monitors::Monitor;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,19 +36,11 @@ pub fn encode_component(s: &str) -> String {
     out
 }
 
-fn asset_url(path: &str) -> String {
-    let enc = encode_component(path);
-    if cfg!(any(windows, target_os = "android")) {
-        format!("http://asset.localhost/{enc}")
-    } else {
-        format!("asset://localhost/{enc}")
-    }
-}
-
-pub fn live_query(item: &Item, fit: Fit) -> Result<String, String> {
+/// `media_base` is [`Media::base`]: videos stream from the loopback server, not `asset://`.
+pub fn live_query(item: &Item, fit: Fit, media_base: &str) -> Result<String, String> {
     match item.kind {
         Kind::Scene => Ok(format!("kind=scene&id={}&fit={}", encode_component(&item.src), fit.as_str())),
-        Kind::Video => Ok(format!("kind=video&src={}&fit={}", encode_component(&asset_url(&item.src)), fit.as_str())),
+        Kind::Video => Ok(format!("kind=video&src={}&fit={}", encode_component(&format!("{media_base}/{}", item.id)), fit.as_str())),
         Kind::Image => Err("Images are applied as static wallpapers.".into()),
     }
 }
@@ -65,7 +58,8 @@ pub fn on_destroyed(app: &AppHandle, label: &str) {
     }
 }
 
-/// The caller holds the operations lock through the assignment update.
+/// The caller holds the operations lock through the assignment update and passes a
+/// record resolved from the store, never one supplied by the webview.
 pub async fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(), String> {
     open_window(app, mon, item, fit, 0).await
 }
@@ -80,7 +74,11 @@ async fn open_window(
     if item.kind == Kind::Video && !std::path::Path::new(&item.src).is_file() {
         return Err(format!("“{}” was moved or deleted.", item.title));
     }
-    let query = live_query(item, fit)?;
+    if item.kind == Kind::Video && !is_safe_id(&item.id) {
+        return Err("Invalid wallpaper id.".into());
+    }
+    // `item` is a backend-owned record whose route the library sync already registered.
+    let query = live_query(item, fit, &app.state::<Media>().base())?;
     let registry = app.state::<LiveWindows>();
     let label = format!("live-{}", registry.seq.fetch_add(1, Ordering::Relaxed));
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("live.html?{query}").into()))
@@ -223,10 +221,10 @@ mod tests {
     }
 
     #[test]
-    fn video_query_double_encodes_asset_url() {
-        let item = Item { id: "l".into(), kind: Kind::Video, title: "t".into(), thumb: String::new(), src: "/v/a b.mp4".into(), width: 0, height: 0, origin: "local".into(), score: None };
-        let q = live_query(&item, Fit::Contain).unwrap();
-        assert!(q.starts_with("kind=video&src=") && q.ends_with("&fit=contain"));
-        assert!(q.contains("%252Fv%252Fa%2520b.mp4"));
+    fn video_query_points_at_loopback_server() {
+        let item = Item { id: "local-3".into(), kind: Kind::Video, title: "t".into(), thumb: String::new(), src: "/v/a b.mp4".into(), width: 0, height: 0, origin: "local".into(), score: None };
+        let q = live_query(&item, Fit::Contain, "http://127.0.0.1:5000/media/abc").unwrap();
+        assert_eq!(q, "kind=video&src=http%3A%2F%2F127.0.0.1%3A5000%2Fmedia%2Fabc%2Flocal-3&fit=contain");
+        assert!(!q.contains("asset"));
     }
 }

@@ -4,7 +4,8 @@ import "@fontsource/ibm-plex-sans/600.css";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
-import { api, errorText, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { api, errorText, hasPoster, inTauri, initMedia, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
 import { icon } from "./icons";
 import { SCENES, mountScene, type SceneHandle } from "./live/scenes";
 
@@ -52,10 +53,25 @@ function displayName(m: Monitor): string {
 }
 
 const handles: Record<Region, SceneHandle[]> = { map: [], library: [], inspector: [] };
+const REGION_ROOT: Record<Region, string> = { map: "#drawing", library: "#grid", inspector: "#inspector" };
+
+/** Releases the decoder and buffers now; detached <video> elements otherwise linger until GC. */
+function releaseVideo(v: HTMLVideoElement) {
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
+}
+
 function disposeRegion(r: Region) {
   handles[r].forEach((h) => h.dispose());
   handles[r] = [];
+  document.querySelectorAll<HTMLVideoElement>(`${REGION_ROOT[r]} video`).forEach(releaseVideo);
 }
+
+// A hidden window shouldn't keep decoding the inspector preview.
+document.addEventListener("visibilitychange", () => {
+  document.querySelectorAll<HTMLVideoElement>("#inspector video").forEach((v) => (document.hidden ? v.pause() : void v.play().catch(() => {})));
+});
 
 /** Media element for an item at a given fit. Scenes get a live canvas. */
 function media(item: Item, fit: Fit, region: Region, opts: { full?: boolean } = {}): HTMLElement {
@@ -67,9 +83,19 @@ function media(item: Item, fit: Fit, region: Region, opts: { full?: boolean } = 
     });
     return c;
   }
-  if (item.kind === "video") {
+  const playing = item.kind === "video" && region === "inspector";
+  if (item.kind === "video" && !playing && !hasPoster(item)) {
+    // No poster image (ffmpeg missing): a paused first frame. Grid and map never play video.
     const v = document.createElement("video");
-    Object.assign(v, { muted: true, loop: true, autoplay: true, playsInline: true, preload: "metadata" });
+    Object.assign(v, { muted: true, playsInline: true, preload: "metadata", disablePictureInPicture: true });
+    v.src = `${mediaUrl(item, "src")}#t=0.1`;
+    v.className = "media";
+    v.style.objectFit = fit;
+    return v;
+  }
+  if (playing) {
+    const v = document.createElement("video");
+    Object.assign(v, { muted: true, loop: true, autoplay: !document.hidden, playsInline: true, preload: "auto", disablePictureInPicture: true });
     v.src = mediaUrl(item, "src");
     v.className = "media";
     v.style.objectFit = fit;
@@ -203,7 +229,13 @@ function renderMap() {
   const vw = maxX - minX, vh = maxY - minY;
   $("#sheet-meta").innerHTML = `<span>${ms.length} display${ms.length > 1 ? "s" : ""}</span><span class="mono">${fmt(vw)} × ${fmt(vh)} virtual</span>`;
 }
-new ResizeObserver(() => renderMap()).observe(drawing);
+let mapSize = "";
+new ResizeObserver(([entry]) => {
+  const size = `${Math.round(entry.contentRect.width)}x${Math.round(entry.contentRect.height)}`;
+  if (size === mapSize) return; // nothing to re-lay-out
+  mapSize = size;
+  renderMap();
+}).observe(drawing);
 
 // ---------- library ----------
 function currentItems(): Item[] {
@@ -565,11 +597,28 @@ document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
 $("#refresh").addEventListener("click", () => loadMonitors(true));
 
 (async () => {
+  // The backend fills in posters and sizes for older imports after startup. Listen
+  // before reading any state so a backfill that finishes early can't be missed.
+  if (inTauri) {
+    await listen("library-updated", async () => {
+      try {
+        state.assignments = await api.assignments();
+        renderMap();
+        if (state.tab === "local") {
+          await loadLocal();
+          renderGrid();
+        }
+      } catch (e) {
+        setStatus("err", errorText(e));
+      }
+    });
+  }
   try {
     [state.assignments, state.desktopReady] = await Promise.all([api.assignments(), api.desktopReady()]);
   } catch (e) {
     setStatus("err", errorText(e));
   }
+  await initMedia();
   await loadMonitors(true);
   setInterval(() => document.visibilityState === "visible" && loadMonitors(), 4000);
 })();
