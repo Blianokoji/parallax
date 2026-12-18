@@ -33,15 +33,28 @@ pub struct Assignment {
     pub fit: Fit,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default)]
     pub autostart_initialized: bool,
     #[serde(default)]
+    pub pixabay_api_key: Option<String>,
+    #[serde(default)]
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("autostart_initialized", &self.autostart_initialized)
+            .field("pixabay_api_key", &self.pixabay_api_key.as_ref().map(|_| "<redacted>"))
+            .field("assignments", &self.assignments)
+            .field("local", &self.local)
+            .finish()
+    }
 }
 
 /// Keep an existing stable assignment when multiple keys describe one display.
