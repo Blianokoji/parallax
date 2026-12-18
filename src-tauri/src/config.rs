@@ -31,6 +31,40 @@ pub struct Assignment {
     pub item: Item,
     #[serde(default)]
     pub fit: Fit,
+    /// Unix milliseconds of the last successful apply; 0 for pre-0.1.2 configs.
+    #[serde(default)]
+    pub applied_at: u64,
+}
+
+/// Most recent wallpapers kept in history.
+pub const RECENT_CAP: usize = 50;
+
+/// One logged apply, newest first in `Config::recent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentEntry {
+    pub item: Item,
+    pub monitor_id: String,
+    pub monitor_name: String,
+    #[serde(default)]
+    pub fit: Fit,
+    pub applied_at: u64,
+}
+
+impl RecentEntry {
+    fn key(&self) -> (&str, &str) {
+        let item = if self.item.id.is_empty() { &self.item.src } else { &self.item.id };
+        (item, &self.monitor_id)
+    }
+}
+
+/// Log an apply: strip the transient score, drop any older entry for the same
+/// item on the same display, put the new one first, and keep at most `cap`.
+pub fn record_recent(recent: &mut Vec<RecentEntry>, mut entry: RecentEntry, cap: usize) {
+    entry.item.score = None;
+    recent.retain(|e| e.key() != entry.key());
+    recent.insert(0, entry);
+    recent.truncate(cap);
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -44,6 +78,8 @@ pub struct Config {
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,
+    #[serde(default)]
+    pub recent: Vec<RecentEntry>,
     /// Never decreases: a removed item's id (and so its cacheable media URL) is not reused.
     #[serde(default)]
     pub next_local_id: u64,
@@ -56,6 +92,8 @@ impl std::fmt::Debug for Config {
             .field("pixabay_api_key", &self.pixabay_api_key.as_ref().map(|_| "<redacted>"))
             .field("assignments", &self.assignments)
             .field("local", &self.local)
+            .field("recent", &self.recent)
+            .field("next_local_id", &self.next_local_id)
             .finish()
     }
 }
@@ -104,7 +142,8 @@ impl Store {
     /// assignment, and every id handed out before, are skipped.
     pub fn take_local_id(&mut self) -> u64 {
         let assigned = self.data.assignments.values().map(|a| &a.item);
-        let used = self.data.local.iter().chain(assigned).filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
+        let recent = self.data.recent.iter().map(|r| &r.item);
+        let used = self.data.local.iter().chain(assigned).chain(recent).filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
         let id = used.max(self.data.next_local_id);
         self.data.next_local_id = id + 1;
         id
@@ -132,6 +171,60 @@ mod tests {
     use super::*;
     use crate::library::Kind;
 
+    fn entry(id: &str, monitor: &str, at: u64) -> RecentEntry {
+        RecentEntry {
+            item: Item { id: id.into(), kind: Kind::Image, title: id.into(), thumb: id.into(), src: id.into(), width: 1920, height: 1080, origin: "wallhaven".into(), score: Some(0.9) },
+            monitor_id: monitor.into(),
+            monitor_name: "Display 1".into(),
+            fit: Fit::Cover,
+            applied_at: at,
+        }
+    }
+
+    #[test]
+    fn v011_config_without_new_fields_loads() {
+        let json = r#"{"autostartInitialized":true,"assignments":{"D1":{"item":{"id":"scene-aurora","kind":"scene","title":"Aurora","thumb":"aurora","src":"aurora","width":0,"height":0,"origin":"builtin"},"fit":"cover"}},"local":[]}"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.assignments["D1"].applied_at, 0);
+        assert!(cfg.recent.is_empty());
+    }
+
+    #[test]
+    fn record_recent_dedupes_strips_score_and_caps() {
+        let mut recent = vec![];
+        record_recent(&mut recent, entry("a", "D1", 1), 50);
+        record_recent(&mut recent, entry("b", "D1", 2), 50);
+        record_recent(&mut recent, entry("a", "D2", 3), 50); // other display: kept
+        record_recent(&mut recent, entry("a", "D1", 4), 50); // same pair: moves to front
+        let order: Vec<_> = recent.iter().map(|e| (e.item.id.as_str(), e.monitor_id.as_str(), e.applied_at)).collect();
+        assert_eq!(order, [("a", "D1", 4), ("a", "D2", 3), ("b", "D1", 2)]);
+        assert!(recent.iter().all(|e| e.item.score.is_none()));
+
+        let mut recent = vec![];
+        for i in 0..60 {
+            record_recent(&mut recent, entry(&format!("w{i}"), "D1", i), RECENT_CAP);
+        }
+        assert_eq!(recent.len(), 50);
+        assert_eq!(recent[0].item.id, "w59");
+        assert_eq!(recent[49].item.id, "w10");
+    }
+
+    #[test]
+    fn record_recent_falls_back_to_src_without_id() {
+        let mut recent = vec![];
+        let mut a = entry("", "D1", 1);
+        a.item.src = "C:/a.png".into();
+        let mut b = entry("", "D1", 2);
+        b.item.src = "C:/b.png".into();
+        let mut a2 = a.clone();
+        a2.applied_at = 3;
+        for e in [a, b, a2] {
+            record_recent(&mut recent, e, 50);
+        }
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].item.src, "C:/a.png");
+    }
+
     #[test]
     fn migrates_legacy_keys_without_overwriting_assignments() {
         let name = r"\\.\DISPLAY1";
@@ -141,6 +234,7 @@ mod tests {
         let assignment = |fit| Assignment {
             item: Item { id: "scene-aurora".into(), kind: Kind::Scene, title: "Aurora".into(), thumb: "aurora".into(), src: "aurora".into(), width: 0, height: 0, origin: "builtin".into(), score: None },
             fit,
+            applied_at: 0,
         };
         let monitors = [monitor];
         let stable = &monitors[0].id;
@@ -170,7 +264,7 @@ mod tests {
         let mut s = Store::load(path.clone());
         assert!(s.data.assignments.is_empty());
         let item = Item { id: "scene-aurora".into(), kind: Kind::Scene, title: "Aurora".into(), thumb: "aurora".into(), src: "aurora".into(), width: 0, height: 0, origin: "builtin".into(), score: None };
-        s.data.assignments.insert("D1".into(), Assignment { item, fit: Fit::Contain });
+        s.data.assignments.insert("D1".into(), Assignment { item, fit: Fit::Contain, applied_at: 0 });
         s.save().unwrap();
         let again = Store::load(path.clone());
         assert!(!again.data.autostart_initialized);
@@ -195,7 +289,7 @@ mod tests {
         s.data.local.retain(|i| i.id != "local-1"); // remove the highest id
         assert_eq!(s.take_local_id(), 2);
         // An assignment that outlived its library entry also holds its id.
-        s.data.assignments.insert("D1".into(), Assignment { item: item(9), fit: Fit::Cover });
+        s.data.assignments.insert("D1".into(), Assignment { item: item(9), fit: Fit::Cover, applied_at: 0 });
         assert_eq!(s.take_local_id(), 10);
         // Old configs without the counter derive it from what they hold.
         let legacy: Config = serde_json::from_str(r#"{"local":[]}"#).unwrap();

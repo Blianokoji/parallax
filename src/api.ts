@@ -36,6 +36,18 @@ export interface Item {
 export interface Assignment {
   item: Item;
   fit: Fit;
+  /** Unix ms of the last apply; 0 for wallpapers applied before history existed. */
+  appliedAt: number;
+}
+
+/** One logged apply. `missing` = a local file that is no longer on disk. */
+export interface RecentEntry {
+  item: Item;
+  monitorId: string;
+  monitorName: string;
+  fit: Fit;
+  appliedAt: number;
+  missing: boolean;
 }
 
 export interface Page {
@@ -54,6 +66,9 @@ const real = {
   local: (width: number, height: number) => invoke<Item[]>("get_local", { width, height }),
   removeLocal: (id: string) => invoke<void>("remove_local", { id }),
   assignments: () => invoke<Record<string, Assignment>>("get_assignments"),
+  recent: (width: number, height: number) => invoke<RecentEntry[]>("get_recent", { width, height }),
+  removeRecent: (appliedAt: number, itemId: string, monitorId: string) => invoke<void>("remove_recent", { appliedAt, itemId, monitorId }),
+  clearRecent: () => invoke<void>("clear_recent"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   desktopReady: () => invoke<boolean>("desktop_status"),

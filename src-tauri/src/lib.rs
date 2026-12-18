@@ -7,7 +7,7 @@ mod media;
 mod monitors;
 mod suggest;
 
-use config::{Assignment, Fit, Store};
+use config::{Assignment, Fit, RecentEntry, Store};
 use library::{Item, Kind, Page, Source};
 use media::Media;
 use tokio::io::AsyncWriteExt;
@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
@@ -194,18 +195,32 @@ fn thumb_dir(app: &AppHandle) -> CmdResult<PathBuf> {
 }
 
 /// Rebuilds the media routes from the store, the only source of paths the loopback
-/// server may serve. Call after every change to the library or the assignments.
+/// server may serve. Call after every change to the library, assignments, or history.
 fn sync_media(media: &Media, store: &Store) {
-    // Assigned items first so a library entry wins an id clash.
-    media.sync(store.data.assignments.values().map(|a| &a.item).chain(store.data.local.iter()));
+    // History -> assigned -> library so library entries win any id clash.
+    media.sync(
+        store
+            .data
+            .recent
+            .iter()
+            .map(|r| &r.item)
+            .chain(store.data.assignments.values().map(|a| &a.item))
+            .chain(store.data.local.iter()),
+    );
 }
 
-/// Deletes a generated poster once nothing in the library or assignments references that poster path.
+/// Deletes a generated poster once nothing in the library, assignments, or history references that poster path.
 fn drop_orphan_poster(app: &AppHandle, store: &Store, item: &Item) {
     if item.thumb == item.src {
         return;
     }
-    let in_use = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.thumb == item.thumb);
+    let in_use = store
+        .data
+        .local
+        .iter()
+        .chain(store.data.assignments.values().map(|a| &a.item))
+        .chain(store.data.recent.iter().map(|r| &r.item))
+        .any(|i| i.thumb == item.thumb);
     // Only files inside our own cache dir are ours to delete.
     if let (false, Ok(dir)) = (in_use, thumb_dir(app)) {
         if Path::new(&item.thumb).starts_with(dir) {
@@ -232,7 +247,8 @@ fn backfill_posters(app: &AppHandle) {
         let mut store = lock(&state);
         let data = &mut store.data;
         let assigned = data.assignments.values_mut().map(|a| &mut a.item);
-        for it in data.local.iter_mut().chain(assigned).filter(|i| i.kind == Kind::Video && i.src == src) {
+        let recent = data.recent.iter_mut().map(|r| &mut r.item);
+        for it in data.local.iter_mut().chain(assigned).chain(recent).filter(|i| i.kind == Kind::Video && i.src == src) {
             if it.width == 0 {
                 (it.width, it.height) = (width, height);
             }
@@ -268,6 +284,75 @@ fn get_media_base(media: State<'_, Media>) -> String {
 #[tauri::command]
 fn get_assignments(state: State<'_, AppState>) -> BTreeMap<String, Assignment> {
     lock(&state).data.assignments.clone()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A history entry scored for the selected display; `missing` marks local
+/// files that no longer exist on disk.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentView {
+    #[serde(flatten)]
+    entry: RecentEntry,
+    missing: bool,
+}
+
+#[tauri::command]
+fn get_recent(state: State<'_, AppState>, width: u32, height: u32) -> Vec<RecentView> {
+    let entries = lock(&state).data.recent.clone();
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            let missing = entry.item.origin == "local" && entry.item.kind != Kind::Scene && !Path::new(&entry.item.src).is_file();
+            entry.item = with_scores(vec![entry.item], width, height).remove(0);
+            RecentView { entry, missing }
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn remove_recent(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, applied_at: u64, item_id: String, monitor_id: String) -> CmdResult<()> {
+    let mut store = lock(&state);
+    let previous = store.data.recent.clone();
+    let removed: Vec<Item> = store
+        .data
+        .recent
+        .iter()
+        .filter(|e| e.applied_at == applied_at && e.item.id == item_id && e.monitor_id == monitor_id)
+        .map(|e| e.item.clone())
+        .collect();
+    store.data.recent.retain(|e| !(e.applied_at == applied_at && e.item.id == item_id && e.monitor_id == monitor_id));
+    if let Err(e) = store.save() {
+        store.data.recent = previous;
+        return Err(e);
+    }
+    for item in &removed {
+        drop_orphan_poster(&app, &store, item);
+    }
+    sync_media(&media, &store);
+    drop(store);
+    let _ = app.emit("recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_recent(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>) -> CmdResult<()> {
+    let mut store = lock(&state);
+    let previous = std::mem::take(&mut store.data.recent);
+    if let Err(e) = store.save() {
+        store.data.recent = previous;
+        return Err(e);
+    }
+    for entry in &previous {
+        drop_orphan_poster(&app, &store, &entry.item);
+    }
+    sync_media(&media, &store);
+    drop(store);
+    let _ = app.emit("recent-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -322,6 +407,9 @@ fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
 
+/// Event fired whenever the applied wallpaper set changes (apply, clear, restore).
+const WALLPAPER_CHANGED: &str = "wallpaper://changed";
+
 /// Canonical built-in scene catalog.
 fn builtin_scene(id_or_src: &str) -> Option<(&'static str, &'static str)> {
     match id_or_src {
@@ -334,15 +422,15 @@ fn builtin_scene(id_or_src: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The record to act on for a webview-supplied item. Built-in scenes are resolved
-/// from the static catalog, allowlisted online sources are validated by `(origin, kind)`
-/// (and host-checked in `resolve_remote_media`), and everything else is looked up by
-/// id among backend-owned local library/assignment records.
-fn authoritative(store: &Store, item: &Item) -> CmdResult<Item> {
+/// The webview is untrusted: every item is checked against its `(origin, kind)`
+/// before the engine touches it. Built-in scenes resolve from the static catalog,
+/// allowlisted online sources are host- and id-checked, and local files must match
+/// a backend-owned record in the library, assignments, or history.
+fn authorize_in(data: &config::Config, item: &Item) -> CmdResult<Item> {
     match (item.origin.as_str(), item.kind) {
         ("builtin", Kind::Scene) => {
             let (slug, name) = builtin_scene(&item.src).ok_or("Unknown built-in scene.")?;
-            return Ok(Item {
+            Ok(Item {
                 id: format!("scene-{slug}"),
                 kind: Kind::Scene,
                 title: name.into(),
@@ -352,23 +440,34 @@ fn authoritative(store: &Store, item: &Item) -> CmdResult<Item> {
                 height: 0,
                 origin: "builtin".into(),
                 score: None,
-            });
+            })
         }
+        ("builtin", _) => Err("Built-in wallpapers must be live scenes.".into()),
         ("wallhaven" | "wikimedia" | "cma", Kind::Image) | ("pixabay", Kind::Video) => {
-            return Ok(item.clone());
+            if !library::is_allowed_remote(&item.src) {
+                return Err("Refusing to download from an unknown host.".into());
+            }
+            if !library::is_safe_id(&item.id) {
+                return Err("Invalid wallpaper id.".into());
+            }
+            Ok(item.clone())
         }
-        (_, Kind::Scene) => return Err("Invalid wallpaper source.".into()),
-        _ => {}
+        ("wallhaven" | "wikimedia" | "cma" | "pixabay", _) => Err("Unsupported wallpaper kind for this source.".into()),
+        ("local", Kind::Image | Kind::Video) => {
+            let known = data
+                .local
+                .iter()
+                .chain(data.assignments.values().map(|a| &a.item))
+                .chain(data.recent.iter().map(|r| &r.item))
+                .find(|i| i.origin == "local" && i.kind == item.kind && i.id == item.id)
+                .ok_or("That file isn't in your library. Import it first.")?;
+            if !Path::new(&known.src).is_file() {
+                return Err(format!("“{}” was moved or deleted.", known.title));
+            }
+            Ok(known.clone())
+        }
+        _ => Err("Unsupported wallpaper source.".into()),
     }
-    let assigned = store.data.assignments.values().map(|a| &a.item);
-    store
-        .data
-        .local
-        .iter()
-        .chain(assigned)
-        .find(|i| i.id == item.id && i.origin == "local" && i.kind != Kind::Scene)
-        .cloned()
-        .ok_or_else(|| "That file isn't in your library. Import it first.".into())
 }
 
 async fn resolve_remote_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
@@ -439,19 +538,29 @@ fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
 
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, monitor_id: String, item: Item, fit: Fit) -> CmdResult<()> {
-    let item = authoritative(&lock(&state), &item)?;
+    let item = authorize_in(&lock(&state).data, &item)?;
     let resolved = resolve_media(&app, &state.http, &item).await?;
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
     apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
     let mut store = lock(&state);
-    if let Some(prev) = store.data.assignments.insert(monitor_id, Assignment { item, fit }) {
+    let applied_at = now_ms();
+    let prev = store.data.assignments.insert(monitor_id.clone(), Assignment { item: item.clone(), fit, applied_at });
+    config::record_recent(
+        &mut store.data.recent,
+        RecentEntry { item, monitor_id, monitor_name: mon.name.clone(), fit, applied_at },
+        config::RECENT_CAP,
+    );
+    if let Some(prev) = prev {
         drop_orphan_poster(&app, &store, &prev.item);
     }
     sync_media(&media, &store);
     // Save the wallpaper before attempting optional OS login registration.
     store.save()?;
+    let _ = app.emit("assignments-changed", ());
+    let _ = app.emit("recent-changed", ());
+    let _ = app.emit(WALLPAPER_CHANGED, ());
     if !store.data.autostart_initialized {
         match change_autostart(&app, true) {
             Ok(()) => {
@@ -498,7 +607,11 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
         drop_orphan_poster(&app, &store, &a.item);
     }
     sync_media(&media, &store);
-    store.save()
+    store.save()?;
+    drop(store);
+    let _ = app.emit("assignments-changed", ());
+    let _ = app.emit(WALLPAPER_CHANGED, ());
+    Ok(())
 }
 
 fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
@@ -526,6 +639,7 @@ async fn restore_wallpapers(app: &AppHandle) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut delay = Duration::from_millis(500);
     let mut restored = BTreeSet::new();
+    let mut announced = 0;
     logging::log("Restoring saved wallpapers");
     loop {
         if !cfg!(windows) || desktop::desktop_ready() {
@@ -561,6 +675,10 @@ async fn restore_wallpapers(app: &AppHandle) {
                             }
                             Err(e) => logging::log(&format!("Restore {}: {e}", monitor.name)),
                         }
+                    }
+                    if restored.len() > announced {
+                        announced = restored.len();
+                        let _ = app.emit(WALLPAPER_CHANGED, ());
                     }
                     if assignments.keys().all(|id| restored.contains(id)) {
                         return;
@@ -675,7 +793,8 @@ pub fn run() {
                 }
             }
             let assigned = store.data.assignments.values().map(|a| &a.item);
-            for item in store.data.local.iter().chain(assigned).filter(|i| i.kind != Kind::Scene && i.origin == "local") {
+            let recent = store.data.recent.iter().map(|r| &r.item);
+            for item in store.data.local.iter().chain(assigned).chain(recent).filter(|i| i.kind != Kind::Scene && i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
             }
             let media = Media::start()?;
@@ -708,7 +827,7 @@ pub fn run() {
                 live::on_destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_recent, remove_recent, clear_recent, get_autostart, set_autostart, desktop_status, apply, clear])
         .build(tauri::generate_context!())
         .expect("error while building Parallax")
         .run(|_app, event| {
@@ -726,71 +845,93 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    fn item(id: &str, kind: Kind, src: &str, origin: &str) -> Item {
-        Item { id: id.into(), kind, title: "t".into(), thumb: src.into(), src: src.into(), width: 0, height: 0, origin: origin.into(), score: None }
+    fn item(origin: &str, kind: Kind, id: &str, src: &str) -> Item {
+        Item { id: id.into(), kind, title: id.into(), thumb: src.into(), src: src.into(), width: 0, height: 0, origin: origin.into(), score: None }
     }
 
-    fn store() -> Store {
-        let mut s = Store::load(std::env::temp_dir().join("parallax-lib-nonexistent").join("config.json"));
-        s.data.local.push(item("local-0", Kind::Video, "C:/v/real.mp4", "local"));
-        s.data.assignments.insert("D1".into(), Assignment { item: item("local-7", Kind::Video, "C:/v/assigned.mp4", "local"), fit: Fit::Cover });
-        s
-    }
-
-    #[test]
-    fn known_items_resolve_to_the_stored_record() {
-        let s = store();
-        // The caller's path and thumb are ignored in favor of the backend's.
-        let forged = item("local-0", Kind::Video, "C:/Windows/secret.mp4", "local");
-        assert_eq!(authoritative(&s, &forged).unwrap().src, "C:/v/real.mp4");
-        assert_eq!(authoritative(&s, &item("local-7", Kind::Video, "x", "local")).unwrap().src, "C:/v/assigned.mp4");
+    fn temp_file(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!("parallax-authz-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
-    fn forged_videos_scenes_and_local_files_are_rejected() {
-        let s = store();
-        // Forged origin must not skip validation.
-        for origin in ["wallhaven", "builtin", "anything"] {
-            assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/Windows/secret.mp4", origin)).is_err());
-            // A known id with a forged origin still yields only the stored record.
-            let known = authoritative(&s, &item("local-0", Kind::Video, "C:/Windows/secret.mp4", origin)).unwrap();
-            assert_eq!((known.src.as_str(), known.origin.as_str()), ("C:/v/real.mp4", "local"));
+    fn rejects_forged_non_local_origin_with_filesystem_path() {
+        let path = temp_file("forged.png");
+        let data = config::Config::default();
+        for origin in ["", "remote", "Local", "file", "wallhaven2"] {
+            let err = authorize_in(&data, &item(origin, Kind::Image, "x", &path)).unwrap_err();
+            assert_eq!(err, "Unsupported wallpaper source.", "origin {origin:?}");
         }
-        // Forged scene with local origin or unknown scene id must be rejected.
-        assert!(authoritative(&s, &item("evil", Kind::Scene, "C:/Windows/secret.txt", "local")).is_err());
-        assert!(authoritative(&s, &item("scene-evil", Kind::Scene, "not-a-scene", "builtin")).is_err());
-        // Unknown id with a known path is not enough, and a non-allowlisted image is a local file read.
-        assert!(authoritative(&s, &item("local-9", Kind::Video, "C:/v/real.mp4", "local")).is_err());
-        assert!(authoritative(&s, &item("x", Kind::Image, "C:/Windows/secret.png", "builtin")).is_err());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn scenes_and_allowlisted_remote_items_pass_through() {
-        let s = store();
-        let sc = authoritative(&s, &item("scene-aurora", Kind::Scene, "aurora", "builtin")).unwrap();
+    fn builtin_allows_only_known_scenes() {
+        let data = config::Config::default();
+        let sc = authorize_in(&data, &item("builtin", Kind::Scene, "scene-aurora", "aurora")).unwrap();
         assert_eq!((sc.id.as_str(), sc.src.as_str(), sc.origin.as_str()), ("scene-aurora", "aurora", "builtin"));
-        assert!(authoritative(&s, &item("abc123", Kind::Image, "https://w.wallhaven.cc/full/ab/x.jpg", "wallhaven")).is_ok());
-        assert!(authoritative(&s, &item("wmc-1", Kind::Image, "https://upload.wikimedia.org/a.jpg", "wikimedia")).is_ok());
-        assert!(authoritative(&s, &item("cma-1", Kind::Image, "https://openaccess-cdn.clevelandart.org/a.jpg", "cma")).is_ok());
-        assert!(authoritative(&s, &item("pxv-1", Kind::Video, "https://cdn.pixabay.com/a.mp4", "pixabay")).is_ok());
+        assert!(authorize_in(&data, &item("builtin", Kind::Scene, "scene-evil", "not-a-scene")).is_err());
+        assert!(authorize_in(&data, &item("local", Kind::Scene, "evil", "C:/Windows/secret.txt")).is_err());
+        assert!(authorize_in(&data, &item("builtin", Kind::Image, "x", "C:/Windows/x.png")).is_err());
+        assert!(authorize_in(&data, &item("builtin", Kind::Video, "x", "C:/Windows/x.mp4")).is_err());
     }
 
     #[test]
-    fn media_routes_follow_library_and_assignments_and_ignore_scenes() {
+    fn online_sources_require_expected_kind_allowed_host_and_safe_id() {
+        let data = config::Config::default();
+        let ok = item("wallhaven", Kind::Image, "wh-abc123", "https://w.wallhaven.cc/full/ab/x.jpg");
+        assert!(authorize_in(&data, &ok).is_ok());
+        assert!(authorize_in(&data, &item("wikimedia", Kind::Image, "wmc-1", "https://upload.wikimedia.org/a.jpg")).is_ok());
+        assert!(authorize_in(&data, &item("cma", Kind::Image, "cma-1", "https://openaccess-cdn.clevelandart.org/a.jpg")).is_ok());
+        assert!(authorize_in(&data, &item("pixabay", Kind::Video, "pxv-1", "https://cdn.pixabay.com/a.mp4")).is_ok());
+        assert!(authorize_in(&data, &Item { kind: Kind::Video, ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { src: "C:/Windows/x.png".into(), ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { src: "https://evil.example/x.jpg".into(), ..ok.clone() }).is_err());
+        assert!(authorize_in(&data, &Item { id: r"..\..\evil".into(), ..ok }).is_err());
+    }
+
+    #[test]
+    fn local_must_match_stored_record_id_and_kind() {
+        let path = temp_file("known.png");
+        let mut stored = item("local", Kind::Image, "local-0", &path);
+        stored.title = "Stored title".into();
+        let data = config::Config { local: vec![stored], ..Default::default() };
+
+        let forged = Item { title: "Forged title".into(), width: 9, ..item("local", Kind::Image, "local-0", "C:/Windows/secret.png") };
+        let trusted = authorize_in(&data, &forged).unwrap();
+        assert_eq!((trusted.id.as_str(), trusted.src.as_str(), trusted.title.as_str(), trusted.width), ("local-0", path.as_str(), "Stored title", 0));
+
+        assert!(authorize_in(&data, &item("local", Kind::Image, "local-99", &path)).is_err());
+        assert!(authorize_in(&data, &item("local", Kind::Video, "local-0", &path)).is_err());
+        assert!(authorize_in(&data, &item("local", Kind::Image, "local-1", "C:/Windows/system.ini")).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_rejects_known_file_that_was_deleted() {
+        let path = temp_file("gone.png");
+        let data = config::Config { local: vec![item("local", Kind::Image, "local-0", &path)], ..Default::default() };
+        std::fs::remove_file(&path).unwrap();
+        assert!(authorize_in(&data, &item("local", Kind::Image, "local-0", &path)).unwrap_err().contains("moved or deleted"));
+    }
+
+    #[test]
+    fn media_routes_follow_library_assignments_history_and_ignore_scenes() {
         let media = Media::start().unwrap();
-        let mut s = store();
-        s.data.assignments.insert("D2".into(), Assignment { item: item("evil-scene", Kind::Scene, "C:/Windows/secret.txt", "local"), fit: Fit::Cover });
+        let mut s = Store::load(std::env::temp_dir().join("parallax-lib-nonexistent").join("config.json"));
+        s.data.local.push(item("local", Kind::Video, "local-0", "C:/v/real.mp4"));
+        s.data.assignments.insert("D1".into(), Assignment { item: item("local", Kind::Video, "local-7", "C:/v/assigned.mp4"), fit: Fit::Cover, applied_at: 0 });
+        s.data.assignments.insert("D2".into(), Assignment { item: item("local", Kind::Scene, "evil-scene", "C:/Windows/secret.txt"), fit: Fit::Cover, applied_at: 0 });
         sync_media(&media, &s);
         assert_eq!(media.lookup("evil-scene"), None);
         assert_eq!(media.lookup("local-0"), Some(PathBuf::from("C:/v/real.mp4")));
-        // An assigned item stays routable (and keeps its poster) after leaving the library.
         s.data.assignments.get_mut("D1").unwrap().item.thumb = "C:/cache/thumbs/p.jpg".into();
         s.data.local.clear();
         sync_media(&media, &s);
         assert_eq!(media.lookup("local-7"), Some(PathBuf::from("C:/v/assigned.mp4")));
         assert_eq!(media.lookup("thumb-local-7"), Some(PathBuf::from("C:/cache/thumbs/p.jpg")));
         assert_eq!(media.lookup("local-0"), None);
-        // Clearing the last assignment of an item no longer in the library drops both routes.
         s.data.assignments.clear();
         sync_media(&media, &s);
         assert_eq!(media.lookup("local-7"), None);
