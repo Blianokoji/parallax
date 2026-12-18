@@ -5,11 +5,11 @@ import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
 import { listen } from "@tauri-apps/api/event";
-import { api, errorText, inTauri, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
+import { api, errorText, inTauri, mediaUrl, type Assignment, type Fit, type Item, type Monitor, type RecentEntry } from "./api";
 import { icon } from "./icons";
 import { SCENES, mountScene, type SceneHandle } from "./live/scenes";
 
-type Tab = "wallhaven" | "local" | "scenes";
+type Tab = "wallhaven" | "local" | "scenes" | "recent";
 type Region = "map" | "library" | "inspector";
 
 const state = {
@@ -23,6 +23,7 @@ const state = {
   lastPage: 1,
   results: [] as Item[],
   local: [] as Item[],
+  recent: [] as RecentEntry[],
   loading: false,
   libraryError: null as string | null,
   preview: null as Item | null,
@@ -47,7 +48,20 @@ const fmt = (n: number) => n.toLocaleString("en-US").replace(/,/g, " ");
 const selectedMonitor = () => state.monitors.find((m) => m.id === state.selected) ?? null;
 const pct = (s: number) => `${Math.round(s * 100)}%`;
 
-function displayName(m: Monitor): string {
+const KIND_LABEL = { image: "Image", video: "Live video", scene: "Live scene" } as const;
+
+/** "Just now", "2m ago", "3h ago", "4d ago"; 0 = applied before history existed. */
+function ago(ms: number): string {
+  if (!ms) return "Earlier";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 45) return "Just now";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+const timeTag = (ms: number) => `<span class="mono" data-at="${ms}">${ago(ms)}</span>`;
+
+function displayName(m: { name: string }): string {
   const n = /DISPLAY(\d+)/i.exec(m.name);
   return n ? `Display ${n[1]}` : m.name;
 }
@@ -117,6 +131,7 @@ $("#app").innerHTML = `
         <button role="tab" data-tab="wallhaven">${icon("star")}Wallhaven</button>
         <button role="tab" data-tab="local">${icon("image")}My files</button>
         <button role="tab" data-tab="scenes">${icon("wave")}Live scenes</button>
+        <button role="tab" data-tab="recent">${icon("clock")}Recent</button>
       </div>
       <div class="lib-tools" id="lib-tools"></div>
     </div>
@@ -174,10 +189,12 @@ function renderMap() {
     else frame.innerHTML = `<span class="screen-empty">System wallpaper</span>`;
     el.append(frame);
 
-    const live = state.assignments[m.id] && state.assignments[m.id].item.kind !== "image";
+    const active = state.assignments[m.id];
+    const live = active && active.item.kind !== "image";
+    el.title = active ? `${displayName(m)} · ${active.item.title}` : `${displayName(m)} · System wallpaper`;
     el.insertAdjacentHTML(
       "beforeend",
-      `<span class="tag"><b>${esc(displayName(m))}</b><span class="mono">${m.ratio}</span>${m.primary ? '<span class="mono dim">main</span>' : ""}${live ? `<span class="live" title="Live wallpaper running">${icon("live", "icon tiny")}</span>` : ""}</span>
+      `<span class="tag"><b>${esc(displayName(m))}</b><span class="mono">${m.ratio}</span>${m.primary ? '<span class="mono dim">main</span>' : ""}${active ? `<span class="tag-title">${esc(active.item.title)}</span>` : ""}${live ? `<span class="live" title="Live wallpaper running">${icon("live", "icon tiny")}</span>` : ""}</span>
        ${sel && state.preview ? '<span class="rev">Preview</span>' : ""}`,
     );
     if (sel) {
@@ -210,6 +227,7 @@ new ResizeObserver(() => renderMap()).observe(drawing);
 // ---------- library ----------
 function currentItems(): Item[] {
   if (state.tab === "scenes") return sceneItems;
+  if (state.tab === "recent") return state.recent.map((r) => r.item);
   const list = state.tab === "local" ? state.local : state.results;
   return state.tab === "local" ? [...list].sort((a, b) => (b.score ?? 0) - (a.score ?? 0)) : list;
 }
@@ -240,11 +258,15 @@ function renderLibraryChrome() {
   } else if (state.tab === "local") {
     tools.innerHTML = `<button class="btn" id="import">${icon("plus")}Import files</button>`;
     $("#import").addEventListener("click", importFiles);
+  } else if (state.tab === "recent" && state.recent.length) {
+    tools.innerHTML = `<button class="btn ghost" id="clear-recent">Clear history</button>`;
+    $("#clear-recent").addEventListener("click", clearRecent);
   } else tools.innerHTML = "";
 
   const sub = $("#lib-sub");
   if (!m) sub.textContent = "";
   else if (state.tab === "scenes") sub.textContent = `Generated live. Each scene recomposes itself for ${displayName(m)}'s ${m.orientation} ${m.ratio} shape.`;
+  else if (state.tab === "recent") sub.textContent = `Newest first, scored for ${displayName(m)}. Double-click or Shift+Enter re-applies to it.`;
   else if (state.tab === "local") sub.textContent = `Your images and videos, best fit for ${displayName(m)} first. Hatching marks what Fill would crop.`;
   else sub.textContent = `${state.matchRatio ? `${m.ratio} wallpapers` : "All ratios, scored"} for ${displayName(m)} · ${fmt(m.width)} × ${fmt(m.height)}. Hatching marks what Fill would crop.`;
 }
@@ -265,7 +287,9 @@ function renderGrid() {
   const items = currentItems();
   if (!items.length) {
     grid.innerHTML =
-      state.tab === "local"
+      state.tab === "recent"
+        ? `<div class="notice">${icon("clock")}<div><p>Nothing applied yet. Wallpapers you apply are logged here, newest first.</p></div></div>`
+        : state.tab === "local"
         ? `<div class="notice">${icon("image")}<div><p>No files yet. Import images or MP4/WebM videos from your PC; they stay where they are.</p><button class="btn" id="import2">${icon("plus")}Import files</button></div></div>`
         : `<div class="notice">${icon("search")}<div><p>No ${m ? m.ratio : ""} results${state.query ? ` for “${esc(state.query)}”` : ""}.</p><button class="btn" id="widen">Show all ratios</button></div></div>`;
     $("#import2")?.addEventListener("click", importFiles);
@@ -277,36 +301,53 @@ function renderGrid() {
     return;
   }
   grid.replaceChildren();
-  for (const item of items) {
+  for (const [idx, item] of items.entries()) {
+    const entry = state.tab === "recent" ? state.recent[idx] : null;
     const ar = item.kind === "scene" || !item.width ? (m ? m.width / m.height : 16 / 9) : item.width / item.height;
     const card = document.createElement("button");
     card.className = `card${state.preview?.id === item.id ? " is-previewing" : ""}`;
     card.style.setProperty("--ar", String(ar));
     card.setAttribute("aria-pressed", String(state.preview?.id === item.id));
-    card.setAttribute("aria-label", `${item.title}${item.width ? `, ${item.width} by ${item.height}` : ""}${item.score != null ? `, ${pct(item.score)} fit` : ""}. Enter to preview, Shift+Enter to apply.`);
-    card.append(media(item, "cover", "library"));
+    card.setAttribute("aria-label", `${item.title}${item.width ? `, ${item.width} by ${item.height}` : ""}${item.score != null ? `, ${pct(item.score)} fit` : ""}${entry ? `, used on ${displayName({ name: entry.monitorName })} ${ago(entry.appliedAt)}${entry.missing ? ", file moved" : ""}` : ""}. Enter to preview, Shift+Enter to apply.`);
+    if (entry?.missing) card.classList.add("is-missing");
+    else card.append(media(item, "cover", "library"));
     const bands = m && item.kind !== "scene" ? cropBands(item.width, item.height, m.width, m.height) : null;
     if (bands) card.insertAdjacentHTML("beforeend", `<span class="crop crop-${bands[0]}" style="--b:${(bands[1] * 100).toFixed(2)}%" aria-hidden="true"></span>`);
     const kindIcon = item.kind === "video" ? icon("film", "icon tiny") : item.kind === "scene" ? icon("live", "icon tiny") : "";
     const fit = item.kind === "scene" ? "Adaptive" : item.score != null ? `${pct(item.score)} fit` : "";
     card.insertAdjacentHTML(
       "beforeend",
-      `<span class="card-foot">${kindIcon}<span class="mono">${fit}</span>${item.width ? `<span class="mono dim res">${item.width}×${item.height}</span>` : ""}</span>
-       ${item.origin === "local" ? `<span class="card-x" role="button" tabindex="-1" data-remove="${esc(item.id)}" title="Remove from library" aria-label="Remove ${esc(item.title)} from library">${icon("x", "icon tiny")}</span>` : ""}`,
+      `<span class="card-foot${entry ? " two" : ""}"><span class="row">${kindIcon}<span class="mono">${fit}</span>${item.width ? `<span class="mono dim res">${item.width}×${item.height}</span>` : ""}</span>${entry ? `<span class="row mono dim">${esc(displayName({ name: entry.monitorName }))} · ${ago(entry.appliedAt)}</span>` : ""}</span>
+       ${entry?.missing ? '<span class="card-badge">File moved</span>' : ""}
+       ${entry ? `<span class="card-x" role="button" tabindex="-1" data-remove-recent title="Remove from history" aria-label="Remove ${esc(item.title)} from history">${icon("x", "icon tiny")}</span>` : ""}
+       ${item.origin === "local" && !entry ? `<span class="card-x" role="button" tabindex="-1" data-remove="${esc(item.id)}" title="Remove from library" aria-label="Remove ${esc(item.title)} from library">${icon("x", "icon tiny")}</span>` : ""}`,
     );
+    const adopt = () => {
+      if (entry && item.kind !== "scene") state.fit = entry.fit;
+    };
     card.addEventListener("click", (e) => {
-      const rm = (e.target as HTMLElement).closest("[data-remove]");
-      if (rm) {
+      const target = e.target as HTMLElement;
+      if (target.closest("[data-remove]")) {
         e.stopPropagation();
         removeLocal(item.id);
         return;
       }
+      if (entry && target.closest("[data-remove-recent]")) {
+        e.stopPropagation();
+        removeRecent(entry);
+        return;
+      }
+      adopt();
       setPreview(item);
     });
-    card.addEventListener("dblclick", () => applyItem(item));
+    card.addEventListener("dblclick", () => {
+      adopt();
+      applyItem(item);
+    });
     card.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.shiftKey) {
         e.preventDefault();
+        adopt();
         applyItem(item);
       }
     });
@@ -351,6 +392,7 @@ function renderInspector() {
       <div><dt>Orientation</dt><dd>${m.orientation[0].toUpperCase() + m.orientation.slice(1)}</dd></div>
       <div><dt>Scale</dt><dd class="mono">${Math.round(m.scale * 100)}%</dd></div>
     </dl>
+    ${currentCard(current)}
     <div class="preview" style="--ar:${m.width / m.height}" id="preview"></div>
     <div class="selection">
       ${
@@ -373,6 +415,9 @@ function renderInspector() {
     <p class="status ${state.status?.tone ?? ""}" role="status">${state.status ? esc(state.status.text) : ""}</p>
     ${state.desktopReady ? "" : `<div class="notice small">${icon("alert")}<p>Couldn't find the desktop layer, so live wallpapers may appear as normal windows. Static images still work.</p></div>`}`;
 
+  const thumb = el.querySelector<HTMLElement>("#cur-thumb");
+  if (thumb && current) thumb.append(currentThumb(current.item));
+  el.querySelector("#back-current")?.addEventListener("click", backToCurrent);
   const pv = $("#preview");
   if (shown) pv.append(media(shown, isScene ? "cover" : state.fit, "inspector", { full: true }));
   else pv.innerHTML = `<span class="screen-empty">System wallpaper</span>`;
@@ -385,6 +430,53 @@ function renderInspector() {
   );
   $("#apply").addEventListener("click", () => shown && applyItem(shown));
   el.querySelector("#clear")?.addEventListener("click", clearLive);
+}
+
+/** What is on the selected display now, always visible even while previewing something else. */
+function currentCard(current: Assignment | undefined): string {
+  const back = state.preview ? `<button class="btn ghost small" id="back-current">Back to current</button>` : "";
+  if (!current) {
+    return `<section class="current" aria-labelledby="cur-h">
+      <h3 id="cur-h" class="field-label">Current wallpaper</h3>
+      <p class="cur-system"><span class="dot" aria-hidden="true"></span>System wallpaper (not managed by Parallax)</p>${back}
+    </section>`;
+  }
+  const it = current.item;
+  return `<section class="current" aria-labelledby="cur-h">
+    <h3 id="cur-h" class="field-label">Current wallpaper</h3>
+    <div class="cur-row">
+      <div class="cur-thumb" id="cur-thumb"></div>
+      <div class="cur-body">
+        <p class="cur-title"><span class="dot on" aria-hidden="true"></span><span class="cur-name" title="${esc(it.title)}">${esc(it.title)}</span></p>
+        <p class="cur-meta">${KIND_LABEL[it.kind]}${it.width ? ` · <span class="mono">${it.width}×${it.height}</span>` : ""}</p>
+        <p class="cur-meta">${it.kind === "scene" ? "Adaptive" : `<span class="mono">${FIT_LABEL[current.fit]}</span>`} · ${timeTag(current.appliedAt)}</p>
+      </div>
+    </div>${back}
+  </section>`;
+}
+
+/** Static swatch only: an image, a tiny generated scene, or a film glyph. Never a playing video. */
+function currentThumb(item: Item): HTMLElement {
+  if (item.kind === "video") {
+    const s = document.createElement("span");
+    s.className = "cur-glyph";
+    s.innerHTML = icon("film");
+    return s;
+  }
+  const el = media(item, "cover", "inspector");
+  el.classList.add("cur-media");
+  return el;
+}
+
+function backToCurrent() {
+  const m = selectedMonitor();
+  if (!m) return;
+  state.preview = null;
+  state.status = null;
+  state.fit = state.assignments[m.id]?.fit ?? "cover";
+  renderMap();
+  renderGrid();
+  renderInspector();
 }
 
 /** Same formula as src-tauri/src/suggest.rs, recomputed because the preview may come from another display's list. */
@@ -457,7 +549,48 @@ async function loadLocal() {
   if (state.selected === m.id) state.local = items; // scores are per display
 }
 
+async function loadRecent() {
+  const m = selectedMonitor();
+  if (!m) return;
+  const entries = await api.recent(m.width, m.height);
+  if (state.selected === m.id) state.recent = entries; // scores are per display
+}
+
+async function refreshRecent() {
+  try {
+    await loadRecent();
+  } catch (e) {
+    setStatus("err", errorText(e));
+  }
+  if (state.tab === "recent") {
+    renderLibraryChrome();
+    renderGrid();
+  }
+}
+
+async function removeRecent(entry: RecentEntry) {
+  try {
+    await api.removeRecent(entry.appliedAt, entry.item.id, entry.monitorId);
+  } catch (e) {
+    setStatus("err", errorText(e));
+    renderInspector();
+  }
+  await refreshRecent();
+}
+
+async function clearRecent() {
+  try {
+    await api.clearRecent();
+    setStatus("ok", "History cleared.");
+  } catch (e) {
+    setStatus("err", errorText(e));
+  }
+  renderInspector();
+  await refreshRecent();
+}
+
 async function refreshLibrary() {
+  if (state.tab === "recent") return refreshRecent();
   if (state.tab === "wallhaven") return search(1);
   if (state.tab === "local") {
     await loadLocal();
@@ -495,6 +628,7 @@ async function applyItem(item: Item) {
   try {
     await api.apply(m.id, item, item.kind === "scene" ? "cover" : state.fit);
     state.assignments = await api.assignments();
+    await refreshRecent();
     if (!inTauri) autostart.checked = await api.getAutostart();
     // The user may have selected another display while this was downloading.
     if (state.selected === m.id) {
@@ -601,6 +735,7 @@ async function initAutostart() {
         state.assignments = await api.assignments();
         await loadMonitors(true);
       });
+      await listen("recent-changed", () => void refreshRecent());
     }
     [state.assignments, state.desktopReady] = await Promise.all([api.assignments(), api.desktopReady()]);
   } catch (e) {
@@ -608,4 +743,5 @@ async function initAutostart() {
   }
   await loadMonitors(true);
   setInterval(() => document.visibilityState === "visible" && loadMonitors(), 4000);
+  setInterval(() => document.querySelectorAll<HTMLElement>("[data-at]").forEach((t) => (t.textContent = ago(Number(t.dataset.at)))), 30_000);
 })();

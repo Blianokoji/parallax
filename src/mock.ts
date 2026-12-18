@@ -1,6 +1,6 @@
 // Browser-only fixture so the UI can be designed and checked with `npm run dev`
 // outside Tauri. Never used inside the app (see `inTauri` in api.ts).
-import type { Assignment, Fit, Item, Monitor, Page } from "./api";
+import type { Assignment, Fit, Item, Monitor, Page, RecentEntry } from "./api";
 
 function art(w: number, h: number, hue: number): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">
@@ -30,9 +30,21 @@ const monitors: Monitor[] = [
   { id: "D3@2560,180", name: "\\\\.\\DISPLAY3", x: 2560, y: 180, width: 1920, height: 1080, scale: 1, primary: false, orientation: "landscape", ratio: "16:9", ratioQuery: "16x9" },
 ];
 
+const MIN = 60_000;
 const assignments: Record<string, Assignment> = {
-  "D3@2560,180": { fit: "cover", item: { id: "scene-aurora", kind: "scene", title: "Aurora", thumb: "aurora", src: "aurora", width: 0, height: 0, origin: "builtin" } },
+  "D3@2560,180": { fit: "cover", appliedAt: Date.now() - 2 * MIN, item: { id: "scene-aurora", kind: "scene", title: "Aurora", thumb: "aurora", src: "aurora", width: 0, height: 0, origin: "builtin" } },
+  "D1@0,0": { fit: "cover", appliedAt: Date.now() - 38 * MIN, item: { id: "wh-mockcur", kind: "image", title: "Dusk ridge", thumb: art(3840, 2160, 18), src: art(3840, 2160, 18), width: 3840, height: 2160, origin: "wallhaven" } },
 };
+
+const wh = (id: string, title: string, w: number, h: number, hue: number): Item => ({ id, kind: "image", title, thumb: art(w, h, hue), src: art(w, h, hue), width: w, height: h, origin: "wallhaven" });
+const recentLog: Omit<RecentEntry, "missing">[] = [
+  { item: assignments["D3@2560,180"].item, monitorId: "D3@2560,180", monitorName: "\\\\.\\DISPLAY3", fit: "cover", appliedAt: assignments["D3@2560,180"].appliedAt },
+  { item: assignments["D1@0,0"].item, monitorId: "D1@0,0", monitorName: "\\\\.\\DISPLAY1", fit: "cover", appliedAt: assignments["D1@0,0"].appliedAt },
+  { item: wh("wh-mockrec1", "Harbour fog", 1080, 1920, 200), monitorId: "D2@-1080,-420", monitorName: "\\\\.\\DISPLAY2", fit: "cover", appliedAt: Date.now() - 3 * 60 * MIN },
+  { item: wh("wh-mockrec2", "Salt flats", 2560, 1440, 120), monitorId: "D1@0,0", monitorName: "\\\\.\\DISPLAY1", fit: "contain", appliedAt: Date.now() - 26 * 60 * MIN },
+  { item: { ...wh("local-9", "Holiday panorama", 5120, 1440, 300), origin: "local" }, monitorId: "D3@2560,180", monitorName: "\\\\.\\DISPLAY3", fit: "cover", appliedAt: Date.now() - 3 * 24 * 60 * MIN },
+];
+const missingIds = new Set(["local-9"]);
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -65,6 +77,19 @@ export const mockApi = {
     })),
   removeLocal: async (_id: string) => {},
   assignments: async () => assignments,
+  recent: async (width: number, height: number): Promise<RecentEntry[]> =>
+    recentLog.map((e) => ({
+      ...e,
+      missing: missingIds.has(e.item.id),
+      item: { ...e.item, score: e.item.width ? score(e.item.width, e.item.height, width, height) : null },
+    })),
+  async removeRecent(appliedAt: number, itemId: string, monitorId: string) {
+    const i = recentLog.findIndex((e) => e.appliedAt === appliedAt && e.item.id === itemId && e.monitorId === monitorId);
+    if (i >= 0) recentLog.splice(i, 1);
+  },
+  clearRecent: async () => {
+    recentLog.length = 0;
+  },
   getAutostart: async () => autostart,
   setAutostart: async (enabled: boolean) => {
     autostart = enabled;
@@ -73,7 +98,13 @@ export const mockApi = {
   desktopReady: async () => true,
   async apply(monitorId: string, item: Item, fit: Fit) {
     await wait(600);
-    assignments[monitorId] = { item, fit };
+    const appliedAt = Date.now();
+    assignments[monitorId] = { item, fit, appliedAt };
+    const m = monitors.find((x) => x.id === monitorId);
+    const key = (e: { item: Item; monitorId: string }) => `${e.item.id || e.item.src}|${e.monitorId}`;
+    const entry = { item: { ...item, score: null }, monitorId, monitorName: m?.name ?? monitorId, fit, appliedAt };
+    const rest = recentLog.filter((e) => key(e) !== key(entry));
+    recentLog.splice(0, recentLog.length, entry, ...rest.slice(0, 49));
     if (!autostartInitialized) {
       autostart = true;
       autostartInitialized = true;

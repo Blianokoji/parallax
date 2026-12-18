@@ -6,16 +6,17 @@ mod logging;
 mod monitors;
 mod suggest;
 
-use config::{Assignment, Fit, Store};
+use config::{Assignment, Fit, RecentEntry, Store};
 use library::{Item, Kind, Page};
 use monitors::Monitor;
 use tauri_plugin_dialog::DialogExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
@@ -113,6 +114,53 @@ fn get_assignments(state: State<'_, AppState>) -> BTreeMap<String, Assignment> {
     lock(&state).data.assignments.clone()
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A history entry scored for the selected display; `missing` marks local
+/// files that no longer exist on disk.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentView {
+    #[serde(flatten)]
+    entry: RecentEntry,
+    missing: bool,
+}
+
+#[tauri::command]
+fn get_recent(state: State<'_, AppState>, width: u32, height: u32) -> Vec<RecentView> {
+    let entries = lock(&state).data.recent.clone();
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            let missing = entry.item.origin == "local" && entry.item.kind != Kind::Scene && !Path::new(&entry.item.src).is_file();
+            entry.item = with_scores(vec![entry.item], width, height).remove(0);
+            RecentView { entry, missing }
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn remove_recent(app: AppHandle, state: State<'_, AppState>, applied_at: u64, item_id: String, monitor_id: String) -> CmdResult<()> {
+    let mut store = lock(&state);
+    store.data.recent.retain(|e| !(e.applied_at == applied_at && e.item.id == item_id && e.monitor_id == monitor_id));
+    store.save()?;
+    drop(store);
+    let _ = app.emit("recent-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_recent(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let mut store = lock(&state);
+    store.data.recent.clear();
+    store.save()?;
+    drop(store);
+    let _ = app.emit("recent-changed", ());
+    Ok(())
+}
+
 #[tauri::command]
 fn get_autostart(app: AppHandle) -> CmdResult<bool> {
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
@@ -165,15 +213,28 @@ fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
 
-/// Local items must be ones the user imported (or already assigned); the
-/// webview can't point the engine at arbitrary files.
+/// Local items must be ones the user imported, assigned or applied before; the
+/// webview can't point the engine at arbitrary files. A known file that has
+/// since been moved or deleted fails with a clear message.
 fn check_known_local(state: &AppState, item: &Item) -> CmdResult<()> {
     if item.origin != "local" {
         return Ok(());
     }
     let store = lock(state);
-    let known = store.data.local.iter().chain(store.data.assignments.values().map(|a| &a.item)).any(|i| i.src == item.src);
-    if known { Ok(()) } else { Err("That file isn't in your library. Import it first.".into()) }
+    let known = store
+        .data
+        .local
+        .iter()
+        .chain(store.data.assignments.values().map(|a| &a.item))
+        .chain(store.data.recent.iter().map(|r| &r.item))
+        .any(|i| i.src == item.src);
+    if !known {
+        return Err("That file isn't in your library. Import it first.".into());
+    }
+    if !Path::new(&item.src).is_file() {
+        return Err(format!("“{}” was moved or deleted.", item.title));
+    }
+    Ok(())
 }
 
 async fn resolve_image(app: &AppHandle, http: &reqwest::Client, item: &Item) -> CmdResult<PathBuf> {
@@ -228,9 +289,17 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
     let mon = find_monitor(&app, &monitor_id)?;
     apply_wallpaper(&app, &mon, &item, fit, resolved_image).await?;
     let mut store = lock(&state);
-    store.data.assignments.insert(monitor_id, Assignment { item, fit });
+    let applied_at = now_ms();
+    store.data.assignments.insert(monitor_id.clone(), Assignment { item: item.clone(), fit, applied_at });
+    config::record_recent(
+        &mut store.data.recent,
+        RecentEntry { item, monitor_id, monitor_name: mon.name.clone(), fit, applied_at },
+        config::RECENT_CAP,
+    );
     // Save the wallpaper before attempting optional OS login registration.
     store.save()?;
+    let _ = app.emit("assignments-changed", ());
+    let _ = app.emit("recent-changed", ());
     if !store.data.autostart_initialized {
         match change_autostart(&app, true) {
             Ok(()) => {
@@ -265,7 +334,10 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -
     live::close(&app, &monitor_id);
     let mut store = lock(&state);
     store.data.assignments.remove(&monitor_id);
-    store.save()
+    store.save()?;
+    drop(store);
+    let _ = app.emit("assignments-changed", ());
+    Ok(())
 }
 
 fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
@@ -417,7 +489,8 @@ pub fn run() {
                 }
             }
             let assigned = store.data.assignments.values().map(|a| &a.item);
-            for item in store.data.local.iter().chain(assigned).filter(|i| i.origin == "local") {
+            let recent = store.data.recent.iter().map(|r| &r.item);
+            for item in store.data.local.iter().chain(assigned).chain(recent).filter(|i| i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
             }
             // Re-check every redirect hop against the host allowlist.
@@ -451,7 +524,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear, get_recent, remove_recent, clear_recent])
         .run(tauri::generate_context!())
         .expect("error while running Parallax");
 }
