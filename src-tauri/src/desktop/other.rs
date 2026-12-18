@@ -2,6 +2,10 @@
 use super::Rect;
 use std::path::Path;
 
+pub fn monitor_device_paths() -> Vec<(String, Rect)> {
+    Vec::new()
+}
+
 pub fn set_static_wallpaper(_rect: Rect, _path: &Path) -> Result<(), String> {
     Err("Per-monitor static wallpapers aren't supported on this OS yet.".into())
 }

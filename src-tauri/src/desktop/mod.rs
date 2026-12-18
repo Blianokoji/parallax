@@ -45,7 +45,7 @@ pub fn pin_behind_icons(window: &tauri::WebviewWindow, rect: Rect) -> Result<(),
     imp::pin_behind_icons(window, rect)
 }
 
-pub use imp::is_pinned_valid;
+pub use imp::{is_pinned_valid, monitor_device_paths};
 
 /// Whether a desktop layer to host live wallpapers was found.
 pub fn desktop_ready() -> bool {

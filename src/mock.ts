@@ -36,6 +36,9 @@ const assignments: Record<string, Assignment> = {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+let autostart = false;
+let autostartInitialized = false;
+
 export const mockApi = {
   monitors: async () => monitors,
   async searchWallhaven(query: string, width: number, height: number, matchRatio: boolean, page: number): Promise<Page> {
@@ -62,10 +65,19 @@ export const mockApi = {
     })),
   removeLocal: async (_id: string) => {},
   assignments: async () => assignments,
+  getAutostart: async () => autostart,
+  setAutostart: async (enabled: boolean) => {
+    autostart = enabled;
+    autostartInitialized = true;
+  },
   desktopReady: async () => true,
   async apply(monitorId: string, item: Item, fit: Fit) {
     await wait(600);
     assignments[monitorId] = { item, fit };
+    if (!autostartInitialized) {
+      autostart = true;
+      autostartInitialized = true;
+    }
   },
   async clear(monitorId: string) {
     delete assignments[monitorId];
