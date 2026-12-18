@@ -1,5 +1,7 @@
 //! Monitor description: orientation and aspect ratio labels.
+use crate::desktop::{self, Rect};
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +98,18 @@ pub fn list(app: &tauri::AppHandle) -> Result<Vec<Monitor>, String> {
         })
         .collect();
     stabilize_ids(&mut list);
+    let devices = desktop::monitor_device_paths();
+    let rects: Vec<_> = devices.iter().map(|(_, rect)| *rect).collect();
+    let mut used = BTreeSet::new();
+    for monitor in &mut list {
+        let rect = Rect { x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height };
+        if let Some(index) = desktop::best_match(&rect, &rects) {
+            let id = &devices[index].0;
+            if used.insert(id) {
+                monitor.id.clone_from(id);
+            }
+        }
+    }
     Ok(list)
 }
 

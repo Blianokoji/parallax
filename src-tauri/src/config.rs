@@ -1,5 +1,7 @@
 //! Persisted settings: per-monitor assignments and the local library.
 use crate::library::Item;
+use crate::monitors::Monitor;
+use std::io::Write;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,9 +37,31 @@ pub struct Assignment {
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default)]
+    pub autostart_initialized: bool,
+    #[serde(default)]
     pub assignments: BTreeMap<String, Assignment>,
     #[serde(default)]
     pub local: Vec<Item>,
+}
+
+/// Keep an existing stable assignment when multiple keys describe one display.
+pub fn migrate_assignment_keys(assignments: &mut BTreeMap<String, Assignment>, monitors: &[Monitor]) -> bool {
+    let mut changed = false;
+    for monitor in monitors {
+        if assignments.contains_key(&monitor.id) {
+            continue;
+        }
+        let positioned = format!("{}@{},{}", monitor.name, monitor.x, monitor.y);
+        let legacy = assignments.remove(&positioned).or_else(|| {
+            let unique = monitors.iter().filter(|m| m.name == monitor.name).count() == 1;
+            unique.then(|| assignments.remove(&monitor.name)).flatten()
+        });
+        if let Some(assignment) = legacy {
+            assignments.insert(monitor.id.clone(), assignment);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub struct Store {
@@ -70,7 +94,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -78,6 +105,36 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::library::Kind;
+
+    #[test]
+    fn migrates_legacy_keys_without_overwriting_assignments() {
+        let name = r"\\.\DISPLAY1";
+        let mut monitor = crate::monitors::describe(0, Some(name), 0, 0, 1920, 1080, 1.0, true);
+        let positioned = monitor.id.clone();
+        monitor.id = r"\\?\DISPLAY#DEL1234#instance#{guid}".into();
+        let assignment = |fit| Assignment {
+            item: Item { id: "scene-aurora".into(), kind: Kind::Scene, title: "Aurora".into(), thumb: "aurora".into(), src: "aurora".into(), width: 0, height: 0, origin: "builtin".into(), score: None },
+            fit,
+        };
+        let monitors = [monitor];
+        let stable = &monitors[0].id;
+        for legacy in [name, &positioned] {
+            let mut assignments = BTreeMap::from([
+                (legacy.into(), assignment(Fit::Contain)),
+                ("disconnected".into(), assignment(Fit::Fill)),
+            ]);
+            assert!(migrate_assignment_keys(&mut assignments, &monitors));
+            assert_eq!(assignments.len(), 2);
+            assert!(!assignments.contains_key(legacy));
+            assert_eq!(assignments[stable].fit, Fit::Contain);
+            assert_eq!(assignments["disconnected"].fit, Fit::Fill);
+
+            assignments.insert(legacy.into(), assignment(Fit::Cover));
+            assert!(!migrate_assignment_keys(&mut assignments, &monitors));
+            assert_eq!(assignments[stable].fit, Fit::Contain);
+            assert_eq!(assignments[legacy].fit, Fit::Cover);
+        }
+    }
 
     #[test]
     fn round_trips_and_tolerates_missing_file() {
@@ -89,7 +146,15 @@ mod tests {
         let item = Item { id: "scene-aurora".into(), kind: Kind::Scene, title: "Aurora".into(), thumb: "aurora".into(), src: "aurora".into(), width: 0, height: 0, origin: "builtin".into(), score: None };
         s.data.assignments.insert("D1".into(), Assignment { item, fit: Fit::Contain });
         s.save().unwrap();
-        let again = Store::load(path);
+        let again = Store::load(path.clone());
+        assert!(!again.data.autostart_initialized);
+        s.data.autostart_initialized = true;
+        s.data.assignments.clear();
+        s.save().unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        let overwritten = Store::load(path);
+        assert!(overwritten.data.autostart_initialized);
+        assert!(overwritten.data.assignments.is_empty());
         assert_eq!(again.data.assignments["D1"].fit, Fit::Contain);
         let _ = std::fs::remove_dir_all(dir);
     }

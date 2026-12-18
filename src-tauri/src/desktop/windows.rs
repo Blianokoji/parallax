@@ -33,25 +33,43 @@ fn shell_path(p: &Path) -> String {
     }
 }
 
+pub fn monitor_device_paths() -> Vec<(String, Rect)> {
+    unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let dw: windows::core::Result<IDesktopWallpaper> =
+            CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL);
+        dw.ok().and_then(|dw| monitor_devices(&dw).ok()).unwrap_or_default()
+    }
+}
+
+fn monitor_devices(dw: &IDesktopWallpaper) -> Result<Vec<(String, Rect)>, String> {
+    unsafe {
+        let count = dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())?;
+        let mut displays = Vec::new();
+        for i in 0..count {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let path = id.to_string();
+            CoTaskMemFree(Some(id.0 as _));
+            let Ok(path) = path else { continue };
+            let Ok(r) = dw.GetMonitorRECT(&HSTRING::from(path.as_str())) else { continue };
+            if r.right > r.left && r.bottom > r.top {
+                displays.push((path, Rect { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }));
+            }
+        }
+        Ok(displays)
+    }
+}
+
 pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
     let abs = shell_path(&std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?);
     unsafe {
         // RPC_E_CHANGED_MODE (already MTA) still leaves COM usable; only balance our own init.
         let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| format!("IDesktopWallpaper unavailable: {e}"))?;
-        let count = dw.GetMonitorDevicePathCount().map_err(|e| e.to_string())?;
-        let mut ids = Vec::new();
-        let mut rects = Vec::new();
-        for i in 0..count {
-            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
-            let owned = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0 as _));
-            let Ok(r) = dw.GetMonitorRECT(&HSTRING::from(owned.as_str())) else { continue };
-            ids.push(owned);
-            rects.push(Rect { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 });
-        }
+        let displays = monitor_devices(&dw)?;
+        let rects: Vec<_> = displays.iter().map(|(_, rect)| *rect).collect();
         let idx = best_match(&rect, &rects).ok_or("No matching display found for this screen.")?;
-        dw.SetWallpaper(&HSTRING::from(ids[idx].as_str()), &HSTRING::from(abs.as_str())).map_err(|e| format!("Setting wallpaper failed: {e}"))?;
+        dw.SetWallpaper(&HSTRING::from(displays[idx].0.as_str()), &HSTRING::from(abs.as_str())).map_err(|e| format!("Setting wallpaper failed: {e}"))?;
         dw.SetPosition(DWPOS_FILL).map_err(|e| e.to_string())?;
     }
     Ok(())

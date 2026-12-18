@@ -10,12 +10,14 @@ use config::{Assignment, Fit, Store};
 use library::{Item, Kind, Page};
 use monitors::Monitor;
 use tauri_plugin_dialog::DialogExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
+use std::time::{Duration, Instant};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 struct AppState {
     store: Mutex<Store>,
@@ -112,6 +114,53 @@ fn get_assignments(state: State<'_, AppState>) -> BTreeMap<String, Assignment> {
 }
 
 #[tauri::command]
+fn get_autostart(app: AppHandle) -> CmdResult<bool> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+fn change_autostart(app: &AppHandle, enabled: bool) -> CmdResult<()> {
+    if enabled {
+        app.autolaunch().enable()
+    } else {
+        app.autolaunch().disable()
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn sync_autostart_controls(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || match get_autostart(handle.clone()) {
+        Ok(enabled) => {
+            if let Err(e) = handle.state::<CheckMenuItem<tauri::Wry>>().set_checked(enabled) {
+                logging::log(&format!("Update tray autostart: {e}"));
+            }
+            let _ = handle.emit("autostart-changed", enabled);
+        }
+        Err(e) => logging::log(&format!("Read autostart state: {e}")),
+    }) {
+        logging::log(&format!("Sync autostart controls: {e}"));
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let result = (|| {
+        let mut store = lock(&state);
+        if !store.data.autostart_initialized {
+            store.data.autostart_initialized = true;
+            if let Err(e) = store.save() {
+                store.data.autostart_initialized = false;
+                return Err(e);
+            }
+        }
+        change_autostart(&app, enabled)
+    })();
+    sync_autostart_controls(&app);
+    result
+}
+
+#[tauri::command]
 fn desktop_status() -> bool {
     desktop::desktop_ready()
 }
@@ -150,6 +199,12 @@ async fn resolve_image(app: &AppHandle, http: &reqwest::Client, item: &Item) -> 
         return Err(format!("Download failed ({}).", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    // A startup restore and an interactive apply can download the same image.
+    static CACHE_WRITE: Mutex<()> = Mutex::new(());
+    let _write = CACHE_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    if file.is_file() {
+        return Ok(file);
+    }
     let tmp = file.with_extension("part");
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
@@ -171,18 +226,36 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, monitor_id: String, i
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
-    match item.kind {
-        Kind::Image => {
-            let path = resolved_image.expect("resolved above");
-            let rect = live::rect_of(&mon);
-            tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
-            live::close(&app, &monitor_id);
-        }
-        Kind::Video | Kind::Scene => live::open(&app, &mon, &item, fit).await?,
-    }
+    apply_wallpaper(&app, &mon, &item, fit, resolved_image).await?;
     let mut store = lock(&state);
     store.data.assignments.insert(monitor_id, Assignment { item, fit });
-    store.save()
+    // Save the wallpaper before attempting optional OS login registration.
+    store.save()?;
+    if !store.data.autostart_initialized {
+        match change_autostart(&app, true) {
+            Ok(()) => {
+                store.data.autostart_initialized = true;
+                let result = store.save();
+                drop(store);
+                logging::log("Enabled start on login on first wallpaper apply");
+                sync_autostart_controls(&app);
+                result?;
+            }
+            Err(e) => logging::log(&format!("Enable start on login: {e}")),
+        }
+    }
+    Ok(())
+}
+
+async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, image: Option<PathBuf>) -> CmdResult<()> {
+    if let Some(path) = image {
+        let rect = live::rect_of(mon);
+        tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string())??;
+        live::close(app, &mon.id);
+        Ok(())
+    } else {
+        live::open(app, mon, item, fit).await
+    }
 }
 
 #[tauri::command]
@@ -195,21 +268,88 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, monitor_id: String) -
     store.save()
 }
 
-async fn restore_live(app: &AppHandle) {
+fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
+    let mut assignments = store.data.assignments.clone();
+    if !config::migrate_assignment_keys(&mut assignments, monitors) {
+        return false;
+    }
+    std::mem::swap(&mut assignments, &mut store.data.assignments);
+    if let Err(e) = store.save() {
+        store.data.assignments = assignments;
+        logging::log(&format!("Save migrated wallpaper assignments: {e}"));
+        return false;
+    }
+    logging::log("Migrated legacy wallpaper assignments");
+    true
+}
+
+async fn restore_wallpapers(app: &AppHandle) {
     let state = app.state::<AppState>();
     let registry = app.state::<live::LiveWindows>();
-    let _operation = registry.operations.lock().await;
-    let assignments = lock(&state).data.assignments.clone();
-    let Ok(monitors) = monitors::list(app) else { return };
-    for (id, a) in assignments {
-        if a.item.kind == Kind::Image {
-            continue; // static wallpapers persist in the OS
-        }
-        if let Some(mon) = monitors.iter().find(|m| m.id == id) {
-            if let Err(e) = live::open(app, mon, &a.item, a.fit).await {
-                logging::log(&format!("restore {id}: {e}"));
+    if lock(&state).data.assignments.is_empty() {
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut delay = Duration::from_millis(500);
+    let mut restored = BTreeSet::new();
+    logging::log("Restoring saved wallpapers");
+    loop {
+        if !cfg!(windows) || desktop::desktop_ready() {
+            match monitors::list(app) {
+                Ok(monitors) => {
+                    let _operation = registry.operations.lock().await;
+                    let (migrated, assignments) = {
+                        let mut store = lock(&state);
+                        let migrated = migrate_assignments(&mut store, &monitors);
+                        (migrated, store.data.assignments.clone())
+                    };
+                    if migrated {
+                        let _ = app.emit("assignments-changed", ());
+                    }
+                    for monitor in &monitors {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let Some(assignment) = assignments.get(&monitor.id) else { continue };
+                        if restored.contains(&monitor.id) {
+                            continue;
+                        }
+                        let result = async {
+                            let image = if assignment.item.kind == Kind::Image {
+                                let budget = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(5));
+                                Some(tokio::time::timeout(budget, resolve_image(app, &state.http, &assignment.item))
+                                    .await.map_err(|_| "Image resolution timed out".to_string())??)
+                            } else {
+                                None
+                            };
+                            apply_wallpaper(app, monitor, &assignment.item, assignment.fit, image).await
+                        }.await;
+                        match result {
+                            Ok(()) => {
+                                logging::log(&format!("Restored wallpaper on {}", monitor.name));
+                                restored.insert(monitor.id.clone());
+                            }
+                            Err(e) => logging::log(&format!("Restore {}: {e}", monitor.name)),
+                        }
+                    }
+                    if assignments.keys().all(|id| restored.contains(id)) {
+                        return;
+                    }
+                }
+                Err(e) => logging::log(&format!("Enumerate displays for wallpaper restore: {e}")),
             }
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let store = lock(&state);
+            for id in store.data.assignments.keys().filter(|id| !restored.contains(*id)) {
+                logging::log(&format!("Wallpaper restore timed out for {id}"));
+            }
+            return;
+        }
+        tokio::time::sleep(delay.min(remaining)).await;
+        delay = (delay * 2).min(Duration::from_secs(4));
     }
 }
 
@@ -224,7 +364,13 @@ fn show_main(app: &AppHandle) {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Open Parallax", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit (stops live wallpapers)", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let enabled = get_autostart(app.clone()).unwrap_or_else(|e| {
+        logging::log(&format!("Read autostart state: {e}"));
+        false
+    });
+    let autostart = CheckMenuItem::with_id(app, "autostart", "Start on login", true, enabled, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &autostart, &quit])?;
+    app.manage(autostart);
     TrayIconBuilder::with_id("main")
         .tooltip("Parallax")
         .icon(app.default_window_icon().cloned().expect("bundle icon"))
@@ -232,6 +378,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "show" => show_main(app),
+            "autostart" => {
+                let result = get_autostart(app.clone()).and_then(|enabled| set_autostart(app.clone(), !enabled));
+                if let Err(e) = result {
+                    logging::log(&format!("Toggle start on login: {e}"));
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -247,12 +399,23 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             logging::init(app.path().app_log_dir()?);
             let cfg_path = app.path().app_config_dir()?.join("config.json");
-            let store = Store::load(cfg_path);
+            let mut store = Store::load(cfg_path);
+            if !store.data.assignments.is_empty() {
+                match monitors::list(app.handle()) {
+                    Ok(monitors) => { migrate_assignments(&mut store, &monitors); }
+                    Err(e) => logging::log(&format!("Enumerate displays at startup: {e}")),
+                }
+            }
             let assigned = store.data.assignments.values().map(|a| &a.item);
             for item in store.data.local.iter().chain(assigned).filter(|i| i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
@@ -270,8 +433,11 @@ pub fn run() {
             app.manage(AppState { store: Mutex::new(store), http });
             app.manage(live::LiveWindows::default());
             setup_tray(app.handle())?;
+            if !std::env::args().any(|arg| arg == "--autostart") {
+                show_main(app.handle());
+            }
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { restore_live(&handle).await });
+            tauri::async_runtime::spawn(async move { restore_wallpapers(&handle).await });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -285,7 +451,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, get_local, import_files, remove_local, get_assignments, get_autostart, set_autostart, desktop_status, apply, clear])
         .run(tauri::generate_context!())
         .expect("error while running Parallax");
 }

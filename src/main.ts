@@ -4,7 +4,8 @@ import "@fontsource/ibm-plex-sans/600.css";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
-import { api, errorText, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { api, errorText, inTauri, mediaUrl, type Assignment, type Fit, type Item, type Monitor } from "./api";
 import { icon } from "./icons";
 import { SCENES, mountScene, type SceneHandle } from "./live/scenes";
 
@@ -101,6 +102,7 @@ $("#app").innerHTML = `
     <span>Parallax</span>
   </div>
   <p class="sheet-meta" id="sheet-meta" aria-live="polite"></p>
+  <label class="switch login-switch"><input id="autostart" type="checkbox" disabled/><span class="track" aria-hidden="true"></span>Start on login</label>
   <button class="icon-btn" id="refresh" title="Re-detect displays" aria-label="Re-detect displays">${icon("refresh")}</button>
 </header>
 <main class="sheet">
@@ -493,6 +495,7 @@ async function applyItem(item: Item) {
   try {
     await api.apply(m.id, item, item.kind === "scene" ? "cover" : state.fit);
     state.assignments = await api.assignments();
+    if (!inTauri) autostart.checked = await api.getAutostart();
     // The user may have selected another display while this was downloading.
     if (state.selected === m.id) {
       state.preview = null;
@@ -564,8 +567,41 @@ document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
 });
 $("#refresh").addEventListener("click", () => loadMonitors(true));
 
-(async () => {
+const autostart = document.querySelector<HTMLInputElement>("#autostart")!;
+autostart.addEventListener("change", async () => {
+  const enabled = autostart.checked;
+  autostart.disabled = true;
   try {
+    await api.setAutostart(enabled);
+  } catch (e) {
+    autostart.checked = await api.getAutostart().catch(() => !enabled);
+    setStatus("err", errorText(e));
+    renderInspector();
+  } finally {
+    autostart.disabled = false;
+  }
+});
+
+async function initAutostart() {
+  if (inTauri) {
+    await listen<boolean>("autostart-changed", ({ payload }) => { autostart.checked = payload; });
+  }
+  autostart.checked = await api.getAutostart();
+  autostart.disabled = false;
+}
+
+(async () => {
+  void initAutostart().catch((e) => {
+    setStatus("err", errorText(e));
+    renderInspector();
+  });
+  try {
+    if (inTauri) {
+      await listen("assignments-changed", async () => {
+        state.assignments = await api.assignments();
+        await loadMonitors(true);
+      });
+    }
     [state.assignments, state.desktopReady] = await Promise.all([api.assignments(), api.desktopReady()]);
   } catch (e) {
     setStatus("err", errorText(e));
