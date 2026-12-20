@@ -1,10 +1,10 @@
 //! Live wallpaper windows: one borderless webview per monitor, pinned behind icons.
 use crate::config::Fit;
-use crate::desktop;
+use crate::desktop::{self, occlusion, Rect};
 use crate::library::{is_safe_id, Item, Kind};
 use crate::media::Media;
 use crate::monitors::{rect_of, Monitor};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -12,11 +12,14 @@ use tokio::sync::oneshot;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// One published live window: its label (fresh per window, because `destroy()` is
-/// asynchronous and a reused label could race the old window) and session generation.
+/// asynchronous and a reused label could race the old window), session generation, the
+/// display rectangle it covers, and the proxy route (`px-…`) it streams, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     label: String,
     generation: u64,
+    rect: Rect,
+    route: Option<String>,
 }
 
 /// monitor id -> live window. Span members share one session generation.
@@ -26,6 +29,42 @@ pub struct LiveWindows {
     labels: Mutex<HashMap<String, Entry>>,
     seq: AtomicU64,
     generation: AtomicU64,
+    /// Host-to-page pause/resume messages are numbered so a late one can't undo a newer one.
+    rev: AtomicU64,
+}
+
+/// What the occlusion watcher needs to know about one published window.
+struct LiveRef {
+    monitor_id: String,
+    label: String,
+    rect: Rect,
+}
+
+impl LiveWindows {
+    fn snapshot(&self) -> Vec<LiveRef> {
+        let labels = self.labels.lock().unwrap_or_else(|p| p.into_inner());
+        labels.iter().map(|(id, e)| LiveRef { monitor_id: id.clone(), label: e.label.clone(), rect: e.rect }).collect()
+    }
+
+    /// Proxy routes the published windows stream.
+    pub fn routes(&self) -> HashSet<String> {
+        self.labels.lock().unwrap_or_else(|p| p.into_inner()).values().filter_map(|e| e.route.clone()).collect()
+    }
+
+    /// Tells a live page to pause or resume. `window.eval` only queues the script for the
+    /// webview thread, so this never blocks the caller; the page has no way to reply.
+    fn set_window_active(&self, app: &AppHandle, label: &str, active: bool) {
+        let rev = self.rev.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.eval(active_script(active, rev));
+        }
+    }
+}
+
+/// `window.__parallaxSetActive(active, rev)`, retried for up to 6 s in case the page's
+/// script hasn't run yet (a window is observed as soon as it is published).
+fn active_script(active: bool, rev: u64) -> String {
+    format!("(function t(n){{var f=window.__parallaxSetActive;if(f)f({active},{rev});else if(n>0)setTimeout(function(){{t(n-1)}},200)}})(30)")
 }
 
 /// A member display's place in a spanned live session, in physical pixels.
@@ -52,19 +91,22 @@ pub fn encode_component(s: &str) -> String {
 }
 
 /// `media_base` is [`Media::base`]: videos stream from the loopback server, not `asset://`.
-pub fn live_query(item: &Item, fit: Fit, media_base: &str) -> Result<String, String> {
+/// `route` is the media id to stream: the item's own id, or a `px-…` proxy of it.
+pub fn live_query(item: &Item, fit: Fit, media_base: &str, route: &str) -> Result<String, String> {
     match item.kind {
         Kind::Scene => Ok(format!("kind=scene&id={}&fit={}", encode_component(&item.src), fit.as_str())),
-        Kind::Video => Ok(format!("kind=video&src={}&fit={}", encode_component(&format!("{media_base}/{}", item.id)), fit.as_str())),
+        Kind::Video => Ok(format!("kind=video&src={}&fit={}", encode_component(&format!("{media_base}/{route}")), fit.as_str())),
         Kind::Image => Err("Images are applied as static wallpapers.".into()),
     }
 }
 
 /// Span parameters for one member window. All members share `epoch_ms` and `generation`.
-pub fn span_query(place: SpanPlace, mon: &Monitor, epoch_ms: u64, generation: u64) -> String {
+/// `sliced`: the video is already this member's slice (a pre-cut proxy), not the whole union.
+pub fn span_query(place: SpanPlace, mon: &Monitor, epoch_ms: u64, generation: u64, sliced: bool) -> String {
     format!(
-        "&spanX={}&spanY={}&spanW={}&spanH={}&monW={}&monH={}&spanEpochMs={epoch_ms}&sessionGen={generation}",
-        place.x, place.y, place.width, place.height, mon.width, mon.height
+        "&spanX={}&spanY={}&spanW={}&spanH={}&monW={}&monH={}&spanEpochMs={epoch_ms}&sessionGen={generation}{}",
+        place.x, place.y, place.width, place.height, mon.width, mon.height,
+        if sliced { "&sliced=1" } else { "" }
     )
 }
 
@@ -73,6 +115,12 @@ pub fn close(app: &AppHandle, monitor_id: &str) {
     if let Some(w) = entry.and_then(|e| app.get_webview_window(&e.label)) {
         let _ = w.destroy();
     }
+    evict_unused_routes(app);
+}
+
+/// Proxy routes nothing streams any more stop being served.
+fn evict_unused_routes(app: &AppHandle) {
+    app.state::<Media>().sync_proxies(&app.state::<LiveWindows>().routes());
 }
 
 pub fn on_destroyed(app: &AppHandle, label: &str) {
@@ -83,49 +131,80 @@ pub fn on_destroyed(app: &AppHandle, label: &str) {
 
 /// Checks a backend-owned record and builds its base query; its media route is already
 /// registered by the library sync.
-fn checked_query(app: &AppHandle, item: &Item, fit: Fit) -> Result<String, String> {
+fn checked_query(app: &AppHandle, item: &Item, fit: Fit, route: Option<&str>) -> Result<String, String> {
     if item.kind == Kind::Video && !std::path::Path::new(&item.src).is_file() {
         return Err(format!("“{}” was moved or deleted.", item.title));
     }
     if item.kind == Kind::Video && !is_safe_id(&item.id) {
         return Err("Invalid wallpaper id.".into());
     }
-    live_query(item, fit, &app.state::<Media>().base())
+    live_query(item, fit, &app.state::<Media>().base(), route.unwrap_or(&item.id))
+}
+
+/// A hidden live window, pinned behind the icons but not yet the monitor's published one.
+pub struct Staged {
+    monitor_id: String,
+    window: WebviewWindow,
+    rect: Rect,
+    query: String,
+    route: Option<String>,
+    generation: u64,
+}
+
+/// Destroys windows that were staged but will not be published.
+pub fn discard(staged: Vec<Staged>) {
+    for s in staged {
+        let _ = s.window.destroy();
+    }
 }
 
 /// The caller holds the operations lock through the assignment update and passes a
-/// record resolved from the store, never one supplied by the webview.
-pub async fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Result<(), String> {
-    let query = checked_query(app, item, fit)?;
-    let generation = app.state::<LiveWindows>().generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let window = stage(app, mon, &query).await?;
-    publish(app, &mon.id, window, generation, query, 0);
+/// record resolved from the store, never one supplied by the webview. `route` streams a
+/// proxy (`px-…`) instead of the item itself.
+pub async fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, route: Option<&str>) -> Result<(), String> {
+    publish_all(app, vec![stage_open(app, mon, item, fit, route).await?]);
     Ok(())
 }
 
-/// One cropped window per member, staged as a batch: if any member fails, every staged
-/// window is destroyed and the members keep what they showed. Members share a clock epoch,
-/// so scenes and videos stay in step across windows.
-pub async fn open_span(app: &AppHandle, members: &[(Monitor, SpanPlace)], item: &Item, fit: Fit, epoch_ms: u64) -> Result<(), String> {
-    let base = checked_query(app, item, fit)?;
+/// Stages `item` on `mon` without replacing its current window.
+pub async fn stage_open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, route: Option<&str>) -> Result<Staged, String> {
+    let query = checked_query(app, item, fit, route)?;
     let generation = app.state::<LiveWindows>().generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut staged = Vec::with_capacity(members.len());
-    for (mon, place) in members {
-        let query = format!("{base}{}", span_query(*place, mon, epoch_ms, generation));
-        match stage(app, mon, &query).await {
-            Ok(window) => staged.push((mon.id.clone(), window, query)),
+    let window = stage(app, mon, &query).await?;
+    Ok(Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation })
+}
+
+/// One cropped window per member, published as a batch: if any member fails, every staged
+/// window is destroyed and the members keep what they showed. Members share a clock epoch,
+/// so scenes and videos stay in step across windows. `routes` (one per member, same order)
+/// are pre-sliced proxies: each member streams its own file instead of cropping the union.
+pub async fn open_span(app: &AppHandle, members: &[(Monitor, SpanPlace)], item: &Item, fit: Fit, epoch_ms: u64, routes: Option<&[String]>) -> Result<(), String> {
+    publish_all(app, stage_span(app, members, item, fit, epoch_ms, routes).await?);
+    Ok(())
+}
+
+/// Stages a span's member windows (all or none) without replacing the current ones.
+pub async fn stage_span(app: &AppHandle, members: &[(Monitor, SpanPlace)], item: &Item, fit: Fit, epoch_ms: u64, routes: Option<&[String]>) -> Result<Vec<Staged>, String> {
+    let generation = app.state::<LiveWindows>().generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut staged: Vec<Staged> = Vec::with_capacity(members.len());
+    for (i, (mon, place)) in members.iter().enumerate() {
+        let route = routes.and_then(|r| r.get(i)).map(String::as_str);
+        let result = match checked_query(app, item, fit, route) {
+            Ok(base) => {
+                let query = format!("{base}{}", span_query(*place, mon, epoch_ms, generation, route.is_some()));
+                stage(app, mon, &query).await.map(|window| Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation })
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(one) => staged.push(one),
             Err(error) => {
-                for (_, window, _) in staged {
-                    let _ = window.destroy();
-                }
+                discard(staged);
                 return Err(error);
             }
         }
     }
-    for (monitor_id, window, query) in staged {
-        publish(app, &monitor_id, window, generation, query, 0);
-    }
-    Ok(())
+    Ok(staged)
 }
 
 /// Builds a hidden window for `query` and pins it behind the icons on `mon`. Not yet
@@ -182,31 +261,34 @@ async fn stage(app: &AppHandle, mon: &Monitor, query: &str) -> Result<WebviewWin
     }
 }
 
-/// Makes `window` the monitor's live window, destroying the one it replaces.
-fn publish(
-    app: &AppHandle,
-    monitor_id: &str,
-    window: WebviewWindow,
-    generation: u64,
-    #[cfg_attr(not(windows), allow(unused_variables))] query: String,
-    #[cfg_attr(not(windows), allow(unused_variables))] attempt: u32,
-) {
-    let entry = Entry { label: window.label().to_owned(), generation };
-    let old = app.state::<LiveWindows>().labels.lock().unwrap_or_else(|p| p.into_inner()).insert(monitor_id.to_owned(), entry);
+/// Makes each staged window its monitor's live window, destroying the ones they replace.
+pub fn publish_all(app: &AppHandle, staged: Vec<Staged>) {
+    for one in staged {
+        publish(app, one, 0);
+    }
+    evict_unused_routes(app);
+}
+
+fn publish(app: &AppHandle, staged: Staged, #[cfg_attr(not(windows), allow(unused_variables))] attempt: u32) {
+    let Staged { monitor_id, window, rect, query, route, generation } = staged;
+    let entry = Entry { label: window.label().to_owned(), generation, rect, route };
+    let old = app.state::<LiveWindows>().labels.lock().unwrap_or_else(|p| p.into_inner()).insert(monitor_id.clone(), entry.clone());
     if let Some(old) = old.filter(|old| old.label != window.label()).and_then(|old| app.get_webview_window(&old.label)) {
         let _ = old.destroy();
     }
     #[cfg(windows)]
-    watch_process(&window, monitor_id.to_owned(), generation, query, attempt);
+    watch_process(&window, monitor_id, entry, query, attempt);
+    #[cfg(not(windows))]
+    let _ = (query, entry);
 }
 
 #[cfg(windows)]
-fn watch_process(window: &WebviewWindow, monitor_id: String, generation: u64, query: String, attempt: u32) {
+fn watch_process(window: &WebviewWindow, monitor_id: String, entry: Entry, query: String, attempt: u32) {
     use crate::logging::log;
     use webview2_com::{Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND, ProcessFailedEventHandler};
 
     let app = window.app_handle().clone();
-    let label = window.label().to_owned();
+    let label = entry.label.clone();
     let opened_at = std::time::Instant::now();
     let result = window.with_webview(move |webview| {
         let mut recovering = false;
@@ -219,8 +301,7 @@ fn watch_process(window: &WebviewWindow, monitor_id: String, generation: u64, qu
             let effective_attempt = if opened_at.elapsed() >= Duration::from_secs(60) { 0 } else { attempt };
             if !recovering && effective_attempt < MAX_RECOVERY_ATTEMPTS {
                 recovering = true;
-                let current = Entry { label: label.clone(), generation };
-                tauri::async_runtime::spawn(recover(app.clone(), monitor_id.clone(), current, query.clone(), effective_attempt));
+                tauri::async_runtime::spawn(recover(app.clone(), monitor_id.clone(), entry.clone(), query.clone(), effective_attempt));
             }
             Ok(())
         }));
@@ -258,15 +339,76 @@ async fn recover(app: AppHandle, monitor_id: String, crashed: Entry, query: Stri
             Err(error) => Err(error),
         };
         match staged {
-            Ok(window) => return publish(&app, &monitor_id, window, crashed.generation, query, retry + 1),
+            Ok(window) => {
+                let again = Staged { monitor_id, window, rect: crashed.rect, query, route: crashed.route.clone(), generation: crashed.generation };
+                return publish(&app, again, retry + 1);
+            }
             Err(error) => crate::logging::log(&format!("{} recovery attempt {} failed: {error}", crashed.label, retry + 1)),
         }
+    }
+}
+
+const WATCH_TICK: Duration = Duration::from_millis(250);
+/// With no live window there is nothing to watch: poll for one rarely.
+const WATCH_IDLE: Duration = Duration::from_secs(1);
+
+/// Turns each evaluation into the messages that must be sent: a window is told when its
+/// display's state changes, and once whenever a window is new (published, or recovered after
+/// a crash), so a replacement never inherits a stale idea of its display.
+#[derive(Default)]
+struct Dispatcher {
+    tracker: occlusion::OcclusionTracker,
+    sent: HashMap<String, bool>,
+}
+
+impl Dispatcher {
+    fn step(&mut self, live: &[LiveRef], snapshot: &occlusion::Snapshot) -> Vec<(String, bool)> {
+        let rects: Vec<Rect> = live.iter().map(|l| l.rect).collect();
+        self.tracker.retain(|id| live.iter().any(|l| l.monitor_id == id));
+        self.sent.retain(|label, _| live.iter().any(|l| &l.label == label));
+        live.iter()
+            .zip(snapshot.inactive_for(&rects))
+            .filter_map(|(l, inactive)| {
+                let active = self.tracker.observe(&l.monitor_id, inactive);
+                (self.sent.insert(l.label.clone(), active) != Some(active)).then(|| (l.label.clone(), active))
+            })
+            .collect()
+    }
+}
+
+/// Starts the one thread that pauses live wallpapers on covered displays and while the
+/// session is locked. Only Windows can be sampled; elsewhere nothing is ever paused.
+pub fn spawn_watcher(app: AppHandle) {
+    if !cfg!(windows) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("parallax-occlusion".into()).spawn(move || {
+        let registry = app.state::<LiveWindows>();
+        let mut dispatcher = Dispatcher::default();
+        loop {
+            let live = registry.snapshot();
+            if live.is_empty() {
+                dispatcher = Dispatcher::default();
+                std::thread::sleep(WATCH_IDLE);
+                continue;
+            }
+            if let Some(snapshot) = occlusion::sample() {
+                for (label, active) in dispatcher.step(&live, &snapshot) {
+                    registry.set_window_active(&app, &label, active);
+                }
+            }
+            std::thread::sleep(WATCH_TICK);
+        }
+    });
+    if let Err(error) = spawned {
+        crate::logging::log(&format!("Could not start the occlusion watcher: {error}"));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use occlusion::{MonitorGeometry, Snapshot, WindowSample};
 
     #[test]
     fn encodes_like_js() {
@@ -276,15 +418,67 @@ mod tests {
     #[test]
     fn video_query_points_at_loopback_server() {
         let item = Item { id: "local-3".into(), kind: Kind::Video, title: "t".into(), thumb: String::new(), src: "/v/a b.mp4".into(), width: 0, height: 0, origin: "local".into(), score: None };
-        let q = live_query(&item, Fit::Contain, "http://127.0.0.1:5000/media/abc").unwrap();
+        let q = live_query(&item, Fit::Contain, "http://127.0.0.1:5000/media/abc", &item.id).unwrap();
         assert_eq!(q, "kind=video&src=http%3A%2F%2F127.0.0.1%3A5000%2Fmedia%2Fabc%2Flocal-3&fit=contain");
         assert!(!q.contains("asset"));
+        let q = live_query(&item, Fit::Cover, "http://127.0.0.1:5000/media/abc", "px-00ff").unwrap();
+        assert!(q.contains("%2Fpx-00ff&") && !q.contains("local-3"));
     }
 
     #[test]
     fn span_query_carries_member_place_and_shared_clock() {
         let mon = crate::monitors::describe(1, None, 1920, 0, 1920, 1080, 1.25, false);
         let place = SpanPlace { x: 1920, y: 0, width: 3840, height: 1080 };
-        assert_eq!(span_query(place, &mon, 1_700_000_000_000, 7), "&spanX=1920&spanY=0&spanW=3840&spanH=1080&monW=1920&monH=1080&spanEpochMs=1700000000000&sessionGen=7");
+        assert_eq!(span_query(place, &mon, 1_700_000_000_000, 7, false), "&spanX=1920&spanY=0&spanW=3840&spanH=1080&monW=1920&monH=1080&spanEpochMs=1700000000000&sessionGen=7");
+        assert!(span_query(place, &mon, 1, 7, true).ends_with("&sessionGen=7&sliced=1"));
+    }
+
+    #[test]
+    fn pause_script_carries_state_and_revision_and_waits_for_the_page() {
+        let script = active_script(false, 42);
+        assert!(script.contains("f(false,42)") && script.contains("window.__parallaxSetActive") && script.contains("setTimeout"));
+        assert!(active_script(true, 7).contains("f(true,7)"));
+    }
+
+    fn live_ref(id: &str, label: &str, rect: Rect) -> LiveRef {
+        LiveRef { monitor_id: id.into(), label: label.into(), rect }
+    }
+
+    fn window(rect: Rect) -> WindowSample {
+        WindowSample { rect, visible: true, minimized: false, cloaked: false, class_name: "Notepad".into(), ex_transparent: false, ex_toolwindow: false, opaque_layered: true }
+    }
+
+    #[test]
+    fn dispatches_only_transitions_and_new_windows() {
+        let (a, b) = (Rect { x: 0, y: 0, width: 1920, height: 1080 }, Rect { x: 1920, y: 0, width: 1920, height: 1080 });
+        let monitors = vec![MonitorGeometry { monitor: a, work: a }, MonitorGeometry { monitor: b, work: b }];
+        let snap = |windows: Vec<WindowSample>, locked: bool| Snapshot { monitors: monitors.clone(), windows, locked };
+        let mut d = Dispatcher::default();
+        let live = [live_ref("A", "live-0", a), live_ref("B", "live-1", b)];
+
+        // New windows are told their (active) state once, then nothing while it holds.
+        assert_eq!(d.step(&live, &snap(vec![], false)).len(), 2);
+        assert!(d.step(&live, &snap(vec![], false)).is_empty());
+
+        // A covers A: the first tick is absorbed by hysteresis, the second pauses only A.
+        let covered = snap(vec![window(a)], false);
+        assert!(d.step(&live, &covered).is_empty());
+        assert_eq!(d.step(&live, &covered), [("live-0".to_string(), false)]);
+        assert!(d.step(&live, &covered).is_empty(), "no repeats while paused");
+
+        // Uncovering resumes at once.
+        assert_eq!(d.step(&live, &snap(vec![], false)), [("live-0".to_string(), true)]);
+
+        // A replacement window for a paused display is told the state immediately.
+        d.step(&live, &covered);
+        d.step(&live, &covered);
+        let replaced = [live_ref("A", "live-2", a), live_ref("B", "live-1", b)];
+        assert_eq!(d.step(&replaced, &covered), [("live-2".to_string(), false)]);
+
+        // Locking pauses every display after two ticks; unlocking resumes them.
+        let locked = snap(vec![], true);
+        d.step(&replaced, &locked);
+        assert_eq!(d.step(&replaced, &locked), [("live-1".to_string(), false)]);
+        assert_eq!(d.step(&replaced, &snap(vec![], false)), [("live-2".to_string(), true), ("live-1".to_string(), true)]);
     }
 }

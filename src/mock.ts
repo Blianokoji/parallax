@@ -60,6 +60,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let pixabayConfigured = false;
 let autostart = false;
+let optimizeVideos = true;
 let autostartInitialized = false;
 
 function dissolve(spanId: string, except?: string) {
@@ -130,6 +131,10 @@ export const mockApi = {
   setAutostart: async (enabled: boolean) => {
     autostart = enabled;
     autostartInitialized = true;
+  },
+  getOptimizeLiveVideos: async () => optimizeVideos,
+  setOptimizeLiveVideos: async (enabled: boolean) => {
+    optimizeVideos = enabled;
   },
   desktopReady: async () => true,
   async apply(monitorId: string, item: Item, fit: Fit) {

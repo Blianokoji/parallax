@@ -5,7 +5,7 @@ import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
 import { listen } from "@tauri-apps/api/event";
-import { api, errorText, hasPoster, inTauri, initMedia, mediaUrl, type Assignment, type Fit, type Item, type Monitor, type OnlineSource, type Orientation, type Rect, type RecentEntry, type SpanAssignment, type SpanGroup } from "./api";
+import { api, errorText, hasPoster, inTauri, initMedia, mediaUrl, type Assignment, type Fit, type Item, type Monitor, type OnlineSource, type Orientation, type ProxyState, type ProxyStatus, type Rect, type RecentEntry, type SpanAssignment, type SpanGroup } from "./api";
 import { icon } from "./icons";
 import { SCENES, mountScene, type SceneHandle } from "./live/scenes";
 
@@ -38,6 +38,8 @@ const state = {
   busy: false,
   status: null as { tone: "ok" | "err"; text: string } | null,
   desktopReady: true,
+  /** Latest optimization status per monitor or span id. */
+  proxy: {} as Record<string, ProxyStatus>,
 };
 
 const SOURCE_LABEL: Record<OnlineSource, string> = {
@@ -191,6 +193,7 @@ $("#app").innerHTML = `
     <span>Parallax</span>
   </div>
   <p class="sheet-meta" id="sheet-meta" aria-live="polite"></p>
+  <label class="switch login-switch"><input id="optimize" type="checkbox" disabled/><span class="track" aria-hidden="true"></span>Optimize videos</label>
   <label class="switch login-switch"><input id="autostart" type="checkbox" disabled/><span class="track" aria-hidden="true"></span>Start on login</label>
   <button class="icon-btn" id="refresh" title="Re-detect displays" aria-label="Re-detect displays">${icon("refresh")}</button>
 </header>
@@ -661,6 +664,7 @@ function renderInspector() {
         : ""
     }
     ${currentCard(current)}
+    <div id="proxy-line">${proxyLine(...proxyTarget(m.id, current, owner))}</div>
     <div class="preview" style="--ar:${m.width / m.height}" id="preview"></div>
     <div class="selection">
       ${
@@ -731,6 +735,7 @@ function renderSpanInspector(el: HTMLElement, sp: SpanGroup) {
       <div class="wide"><dt>Members</dt><dd>${members.map((m) => `<span class="member">${esc(displayName(m))}<span class="mono dim">${fmt(m.width)} × ${fmt(m.height)} · ${Math.round(m.scale * 100)}%</span></span>`).join("")}</dd></div>
     </dl>
     ${current ? currentCard(current, current.suspended ? "Suspended until every member display is back." : undefined) : none}
+    <div id="proxy-line">${proxyLine(sp.id, current)}</div>
     <div class="preview" style="--ar:${width / height}" id="preview"></div>
     <div class="selection">
       ${
@@ -777,6 +782,40 @@ function renderSpanInspector(el: HTMLElement, sp: SpanGroup) {
   el.querySelector("#split")?.addEventListener("click", () => splitSpan(sp.id));
 }
 
+
+const PROXY_TEXT: Record<ProxyState, string> = {
+  queued: "Optimizing for this display…",
+  optimizing: "Optimizing for this display…",
+  ready: "Optimized for display",
+  failed: "Couldn't optimize; playing the original",
+  unavailable: "Install ffmpeg to optimize videos",
+};
+
+/** Where a display's optimization status lives: its span's, when a span owns it. */
+function proxyTarget(monitorId: string, current: Assignment | SpanAssignment | undefined, owner: [string, SpanAssignment] | null): [string, Assignment | SpanAssignment | undefined] {
+  return owner && !owner[1].suspended ? [owner[0], owner[1]] : [monitorId, current];
+}
+
+/** One quiet line for a live video that is being (or was) optimized for `target`. */
+function proxyLine(target: string, current: Assignment | SpanAssignment | undefined): string {
+  const s = state.proxy[target];
+  if (!current || current.item.kind !== "video" || !s || s.itemId !== current.item.id) return "";
+  return `<p class="optimize ${s.state}" role="status"><span class="dot ${s.state === "ready" ? "on" : ""}" aria-hidden="true"></span>${PROXY_TEXT[s.state]}</p>`;
+}
+
+/** Updates the status line in place, so a status change never restarts the preview. */
+function refreshProxyLine() {
+  const line = document.querySelector("#proxy-line");
+  if (!line) return;
+  const sp = selectedSpan();
+  if (sp) {
+    line.innerHTML = proxyLine(sp.id, state.spanAssignments[sp.id]);
+    return;
+  }
+  const m = selectedMonitor();
+  if (!m) return;
+  line.innerHTML = proxyLine(...proxyTarget(m.id, state.assignments[m.id], owningSpan(m.id)));
+}
 
 /** What is on the selected display now, always visible even while previewing something else. */
 function currentCard(current: Assignment | SpanAssignment | undefined, note?: string): string {
@@ -1136,6 +1175,26 @@ autostart.addEventListener("change", async () => {
   }
 });
 
+const optimize = document.querySelector<HTMLInputElement>("#optimize")!;
+optimize.addEventListener("change", async () => {
+  const enabled = optimize.checked;
+  optimize.disabled = true;
+  try {
+    await api.setOptimizeLiveVideos(enabled);
+  } catch (e) {
+    optimize.checked = await api.getOptimizeLiveVideos().catch(() => !enabled);
+    setStatus("err", errorText(e));
+    renderInspector();
+  } finally {
+    optimize.disabled = false;
+  }
+});
+
+async function initOptimize() {
+  optimize.checked = await api.getOptimizeLiveVideos();
+  optimize.disabled = false;
+}
+
 async function initAutostart() {
   if (inTauri) {
     await listen<boolean>("autostart-changed", ({ payload }) => { autostart.checked = payload; });
@@ -1146,6 +1205,10 @@ async function initAutostart() {
 
 (async () => {
   void initAutostart().catch((e) => {
+    setStatus("err", errorText(e));
+    renderInspector();
+  });
+  void initOptimize().catch((e) => {
     setStatus("err", errorText(e));
     renderInspector();
   });
@@ -1169,6 +1232,10 @@ async function initAutostart() {
         await loadMonitors(true);
       });
       await listen("recent-changed", () => void refreshRecent());
+      await listen<ProxyStatus>("proxy-status", ({ payload }) => {
+        state.proxy[payload.targetId] = payload;
+        refreshProxyLine();
+      });
       await listen("wallpaper://changed", async () => {
         try {
           await refreshAssignments();

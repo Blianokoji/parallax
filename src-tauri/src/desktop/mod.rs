@@ -25,6 +25,8 @@ pub fn best_match(target: &Rect, candidates: &[Rect]) -> Option<usize> {
     })
 }
 
+pub mod occlusion;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

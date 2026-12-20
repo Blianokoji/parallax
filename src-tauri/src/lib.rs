@@ -5,6 +5,7 @@ mod live;
 mod logging;
 mod media;
 mod monitors;
+mod proxy;
 mod span;
 mod suggest;
 
@@ -15,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use desktop::Rect;
 use monitors::{Monitor, SpanGroup};
 use tauri_plugin_dialog::DialogExt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -539,6 +540,236 @@ async fn resolve_media(app: &AppHandle, http: &reqwest::Client, item: &Item) -> 
     }
 }
 
+#[tauri::command]
+fn get_optimize_live_videos(state: State<'_, AppState>) -> bool {
+    lock(&state).data.optimize_live_videos
+}
+
+#[tauri::command]
+fn set_optimize_live_videos(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+    {
+        let mut store = lock(&state);
+        let previous = std::mem::replace(&mut store.data.optimize_live_videos, enabled);
+        if let Err(e) = store.save() {
+            store.data.optimize_live_videos = previous;
+            return Err(e);
+        }
+    }
+    if enabled {
+        queue_active_videos(&app);
+    } else {
+        app.state::<proxy::Proxies>().cancel_all();
+    }
+    Ok(())
+}
+
+/// Tells the main window how a display's video optimization is going.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyStatus<'a> {
+    target_id: &'a str,
+    item_id: &'a str,
+    /// `queued` | `optimizing` | `ready` | `failed` | `unavailable`
+    state: &'static str,
+}
+
+fn emit_proxy(app: &AppHandle, target_id: &str, item_id: &str, state: &'static str) {
+    let _ = app.emit_to("main", "proxy-status", ProxyStatus { target_id, item_id, state });
+}
+
+/// The optimization job for showing `item` (its `src` is the file to play) on `spec`, when
+/// optimizing is on and the item is a readable video.
+fn optimization_job(app: &AppHandle, target: &str, item: &Item, spec: proxy::TargetSpec, fit: Fit) -> Option<proxy::Job> {
+    if item.kind != Kind::Video || !lock(&app.state::<AppState>()).data.optimize_live_videos {
+        return None;
+    }
+    proxy::Job::new(target, &item.id, Path::new(&item.src), spec, fit)
+}
+
+/// Routes `job`'s finished proxy files, when they all exist, and marks them recently used.
+fn use_ready_proxy(app: &AppHandle, job: &proxy::Job) -> Option<Vec<String>> {
+    let files = job.ready(app.state::<proxy::Proxies>().dir())?;
+    let media = app.state::<Media>();
+    let routes = job.routes();
+    for (route, file) in routes.iter().zip(files) {
+        proxy::touch(&file);
+        media.register_proxy(route, file);
+    }
+    Some(routes)
+}
+
+/// Shows a video on `mon`: its ready proxy at once, else the original at once with the
+/// proxy made in the background and swapped in when done. Hold the operations lock.
+async fn open_video(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> CmdResult<()> {
+    let job = optimization_job(app, &mon.id, item, proxy::TargetSpec::Single { width: mon.width, height: mon.height }, fit);
+    let routes = job.as_ref().and_then(|j| use_ready_proxy(app, j));
+    live::open(app, mon, item, fit, routes.as_ref().map(|r| r[0].as_str())).await?;
+    match (job, routes) {
+        (Some(job), Some(_)) => emit_proxy(app, &job.target, &job.item_id, "ready"),
+        (Some(job), None) => queue_job(app, job),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Queues `job` behind the display's current (original) window, or swaps a finished proxy in.
+fn queue_job(app: &AppHandle, job: proxy::Job) {
+    let proxies = app.state::<proxy::Proxies>();
+    if let Some(files) = job.ready(proxies.dir()) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { swap_in(&app, &job, files).await });
+    } else if !proxy::tools_available() {
+        emit_proxy(app, &job.target, &job.item_id, "unavailable");
+    } else if job.failed(proxies.dir()) {
+        emit_proxy(app, &job.target, &job.item_id, "failed");
+    } else if proxies.enqueue(job.clone()) {
+        emit_proxy(app, &job.target, &job.item_id, "queued");
+    }
+}
+
+/// Stops optimizing for these displays or spans: their wallpaper is changing.
+fn cancel_optimizing<'a>(app: &AppHandle, targets: impl IntoIterator<Item = &'a str>) {
+    let proxies = app.state::<proxy::Proxies>();
+    for target in targets {
+        proxies.cancel(target);
+    }
+}
+
+/// Turning optimization on: optimize what is already showing, without reapplying.
+fn queue_active_videos(app: &AppHandle) {
+    let Ok(monitors) = monitors::list(app) else { return };
+    let data = lock(&app.state::<AppState>()).data.clone();
+    let media = app.state::<Media>();
+    let video = |item: &Item| (item.kind == Kind::Video).then(|| media.lookup(&item.id)).flatten();
+    for (id, a) in &data.assignments {
+        let (Some(mon), Some(src)) = (monitors.iter().find(|m| &m.id == id), video(&a.item)) else { continue };
+        let spec = proxy::TargetSpec::Single { width: mon.width, height: mon.height };
+        if let Some(job) = proxy::Job::new(id, &a.item.id, &src, spec, a.fit) {
+            queue_job(app, job);
+        }
+    }
+    for (id, s) in data.span_assignments.iter().filter(|(_, s)| !s.suspended) {
+        let Some(src) = video(&s.item) else { continue };
+        if let Some(job) = proxy::Job::new(id, &s.item.id, &src, proxy::TargetSpec::span(s.bounds, &s.rects), s.fit) {
+            queue_job(app, job);
+        }
+    }
+}
+
+/// Whether `job` still describes what the display shows: same video and fit, same geometry,
+/// optimization still on. Hold the operations lock.
+fn job_is_current(app: &AppHandle, job: &proxy::Job) -> bool {
+    let monitor = matches!(job.spec, proxy::TargetSpec::Single { .. }).then(|| find_monitor(app, &job.target).ok()).flatten();
+    let state = app.state::<AppState>();
+    let store = lock(&state);
+    let data = &store.data;
+    data.optimize_live_videos
+        && match &job.spec {
+            proxy::TargetSpec::Single { width, height } => {
+                monitor.is_some_and(|m| (m.width, m.height) == (*width, *height))
+                    && data.assignments.get(&job.target).is_some_and(|a| a.item.id == job.item_id && a.item.kind == Kind::Video && a.fit == job.fit)
+            }
+            proxy::TargetSpec::Span { .. } => data
+                .span_assignments
+                .get(&job.target)
+                .is_some_and(|s| !s.suspended && s.item.id == job.item_id && s.item.kind == Kind::Video && s.fit == job.fit && proxy::TargetSpec::span(s.bounds, &s.rects) == job.spec),
+        }
+}
+
+/// Builds hidden live windows that stream the finished proxies for `job`.
+async fn stage_proxy(app: &AppHandle, job: &proxy::Job, routes: &[String]) -> CmdResult<Vec<live::Staged>> {
+    let state = app.state::<AppState>();
+    let stored = {
+        let store = lock(&state);
+        match &job.spec {
+            proxy::TargetSpec::Single { .. } => store.data.assignments.get(&job.target).map(|a| a.item.clone()),
+            proxy::TargetSpec::Span { .. } => store.data.span_assignments.get(&job.target).map(|s| s.item.clone()),
+        }
+    };
+    let mut item = stored.ok_or("The wallpaper changed.")?;
+    item.src = job.src.to_string_lossy().into_owned();
+    match &job.spec {
+        proxy::TargetSpec::Single { .. } => {
+            let mon = find_monitor(app, &job.target)?;
+            Ok(vec![live::stage_open(app, &mon, &item, job.fit, Some(&routes[0])).await?])
+        }
+        proxy::TargetSpec::Span { .. } => {
+            let monitors = monitors::list(app)?;
+            let group = monitors::detect_spans(&monitors).into_iter().find(|g| g.id == job.target).ok_or("The span's displays changed.")?;
+            let members = members_of(&group, &monitors)?;
+            let places: Vec<(Monitor, live::SpanPlace)> = members
+                .iter()
+                .map(|m| (m.clone(), live::SpanPlace { x: i64::from(m.x) - i64::from(group.bounds.x), y: i64::from(m.y) - i64::from(group.bounds.y), width: group.bounds.width, height: group.bounds.height }))
+                .collect();
+            live::stage_span(app, &places, &item, job.fit, now_ms(), Some(routes)).await
+        }
+    }
+}
+
+/// Replaces a display's original-video window with one streaming its finished proxy, with no
+/// blank frame: the new window is staged beneath the old one, given [`SETTLE`] to paint its
+/// first frame while other work may run, and only then published (which destroys the old one).
+async fn swap_in(app: &AppHandle, job: &proxy::Job, files: Vec<PathBuf>) {
+    let registry = app.state::<live::LiveWindows>();
+    let media = app.state::<Media>();
+    let routes = job.routes();
+    let register = || routes.iter().zip(&files).for_each(|(route, file)| media.register_proxy(route, file.clone()));
+    let staged = {
+        let _operation = registry.operations.lock().await;
+        if !job_is_current(app, job) {
+            return;
+        }
+        register();
+        match stage_proxy(app, job, &routes).await {
+            Ok(staged) => staged,
+            Err(e) => {
+                logging::log(&format!("Stage optimized video for {}: {e}", job.target));
+                emit_proxy(app, &job.target, &job.item_id, "failed");
+                return;
+            }
+        }
+    };
+    tokio::time::sleep(SETTLE).await;
+    let _operation = registry.operations.lock().await;
+    if !job_is_current(app, job) {
+        live::discard(staged);
+        return;
+    }
+    register(); // an unrelated change may have evicted the routes while this settled
+    live::publish_all(app, staged);
+    emit_proxy(app, &job.target, &job.item_id, "ready");
+    drop(_operation);
+    prune_proxies(app).await;
+}
+
+/// How long a staged replacement window paints beneath the old one before it takes over.
+const SETTLE: Duration = Duration::from_millis(800);
+
+/// Reacts to the optimizer worker (which runs on its own thread).
+fn on_proxy_event(app: &AppHandle, job: &proxy::Job, event: proxy::Event) {
+    use proxy::{Event, Outcome};
+    match event {
+        Event::Optimizing => emit_proxy(app, &job.target, &job.item_id, "optimizing"),
+        Event::Finished(Outcome::Ready(files)) => {
+            let (app, job) = (app.clone(), job.clone());
+            tauri::async_runtime::spawn(async move { swap_in(&app, &job, files).await });
+        }
+        Event::Finished(Outcome::Skipped) => emit_proxy(app, &job.target, &job.item_id, "ready"),
+        Event::Finished(Outcome::Failed(why)) => {
+            logging::log(&format!("Optimize video for {}: {why}", job.target));
+            emit_proxy(app, &job.target, &job.item_id, "failed");
+        }
+        Event::Finished(Outcome::Cancelled) => {}
+    }
+}
+
+/// Keeps `$APPCACHE/proxies` within budget; what live windows stream is never removed.
+async fn prune_proxies(app: &AppHandle) {
+    let keep: HashSet<PathBuf> = app.state::<live::LiveWindows>().routes().iter().filter_map(|route| app.state::<Media>().lookup(route)).collect();
+    let dir = app.state::<proxy::Proxies>().dir().to_path_buf();
+    let _ = tauri::async_runtime::spawn_blocking(move || proxy::prune(&dir, &keep)).await;
+}
+
 fn find_monitor(app: &AppHandle, id: &str) -> CmdResult<Monitor> {
     monitors::list(app)?.into_iter().find(|m| m.id == id).ok_or_else(|| "That display is no longer connected.".into())
 }
@@ -550,6 +781,9 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
+    // Whatever was being optimized for this display (or the span it leaves) is now stale.
+    let owner = config::owning_span(&lock(&state).data.span_assignments, &monitor_id).map(str::to_owned);
+    cancel_optimizing(&app, owner.iter().map(String::as_str).chain([monitor_id.as_str()]));
     apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
     let restores = {
         let mut store = lock(&state);
@@ -626,9 +860,10 @@ async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, 
         (Kind::Video, Some(path)) => {
             let mut cached = item.clone();
             cached.src = path.to_string_lossy().into_owned();
-            live::open(app, mon, &cached, fit).await
+            open_video(app, mon, &cached, fit).await
         }
-        (_, None) => live::open(app, mon, item, fit).await,
+        (Kind::Video, None) => open_video(app, mon, item, fit).await,
+        (_, None) => live::open(app, mon, item, fit, None).await,
         _ => Err("Invalid wallpaper media.".into()),
     }
 }
@@ -641,6 +876,7 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
     if let Some(span) = span {
         return split_locked(&app, &media, &span).await;
     }
+    cancel_optimizing(&app, [monitor_id.as_str()]);
     live::close(&app, &monitor_id);
     let mut store = lock(&state);
     let removed = store.data.assignments.remove(&monitor_id);
@@ -698,7 +934,15 @@ async fn show_span(app: &AppHandle, group: &SpanGroup, members: &[Monitor], item
                 .iter()
                 .map(|m| (m.clone(), live::SpanPlace { x: i64::from(m.x) - i64::from(union.x), y: i64::from(m.y) - i64::from(union.y), width: union.width, height: union.height }))
                 .collect();
-            live::open_span(app, &places, &shown, fit, now_ms()).await?;
+            let rects: Vec<Rect> = members.iter().map(monitors::rect_of).collect();
+            let job = optimization_job(app, &group.id, &shown, proxy::TargetSpec::span(union, &rects), fit);
+            let routes = job.as_ref().and_then(|j| use_ready_proxy(app, j));
+            live::open_span(app, &places, &shown, fit, now_ms(), routes.as_deref()).await?;
+            match (job, routes) {
+                (Some(job), Some(_)) => emit_proxy(app, &job.target, &job.item_id, "ready"),
+                (Some(job), None) => queue_job(app, job),
+                _ => {}
+            }
             Ok(None)
         }
         _ => Err("Invalid wallpaper media.".into()),
@@ -776,6 +1020,7 @@ async fn apply_span(app: AppHandle, state: State<'_, AppState>, media: State<'_,
     let monitors = monitors::list(&app)?;
     let group = monitors::detect_spans(&monitors).into_iter().find(|g| g.id == span_id).ok_or("Those displays can't be spanned any more. Re-detect displays and try again.")?;
     let members = members_of(&group, &monitors)?;
+    cancel_optimizing(&app, members.iter().map(|m| m.id.as_str()).chain([group.id.as_str()]));
     let system = system_wallpapers(&members).await;
     let previous = lock(&state).data.clone();
     let generation = show_span(&app, &group, &members, &item, fit, resolved).await?;
@@ -883,6 +1128,7 @@ async fn split_locked(app: &AppHandle, media: &Media, span_id: &str) -> CmdResul
         drop_orphan_posters(app, &store, &previous);
         (members, restores)
     };
+    cancel_optimizing(app, [span_id]);
     for m in &members {
         live::close(app, m);
     }
@@ -909,6 +1155,7 @@ async fn reconcile_spans(app: &AppHandle, monitors: &[Monitor], only_changed: bo
             config::SpanCheck::Suspend => {
                 if !span.suspended {
                     logging::log(&format!("Suspended span {id}: a display is disconnected or changed"));
+                    cancel_optimizing(app, [id.as_str()]);
                     for m in &span.monitor_ids {
                         live::close(app, m);
                     }
@@ -1193,6 +1440,9 @@ pub fn run() {
                 .build()?;
             app.manage(AppState { store: Mutex::new(store), http, pixabay_searches: Mutex::default() });
             app.manage(live::LiveWindows::default());
+            let proxy_handle = app.handle().clone();
+            app.manage(proxy::Proxies::start(app.path().app_cache_dir()?.join("proxies"), move |job, event| on_proxy_event(&proxy_handle, job, event)));
+            live::spawn_watcher(app.handle().clone());
             setup_tray(app.handle())?;
             if !std::env::args().any(|arg| arg == "--autostart") {
                 show_main(app.handle());
@@ -1200,6 +1450,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 restore_wallpapers(&handle).await;
+                prune_proxies(&handle).await;
                 watch_topology(handle).await;
             });
             let handle = app.handle().clone();
@@ -1211,7 +1462,7 @@ pub fn run() {
                 live::on_destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_span_assignments, get_spans, get_recent, remove_recent, clear_recent, get_autostart, set_autostart, desktop_status, apply, apply_span, split_span, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_span_assignments, get_spans, get_recent, remove_recent, clear_recent, get_autostart, set_autostart, get_optimize_live_videos, set_optimize_live_videos, desktop_status, apply, apply_span, split_span, clear])
         .build(tauri::generate_context!())
         .expect("error while building Parallax")
         .run(|_app, event| {

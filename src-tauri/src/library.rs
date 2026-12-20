@@ -611,7 +611,7 @@ pub fn kind_for_path(path: &std::path::Path) -> Option<Kind> {
 }
 
 /// `ffmpeg`/`ffprobe` without a console flash on Windows.
-fn quiet(program: &str) -> std::process::Command {
+pub(crate) fn quiet(program: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]

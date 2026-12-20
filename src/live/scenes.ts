@@ -6,6 +6,9 @@ export interface SceneMeta {
 }
 
 export interface SceneHandle {
+  /** Host pause/resume (covered or locked display). Combined with page visibility and
+   * reduced motion: paused cancels the frame loop, resuming redraws at once. */
+  setActive(active: boolean): void;
   dispose(): void;
 }
 
@@ -578,6 +581,7 @@ function mountFallback(canvas: HTMLCanvasElement, gradient: string): SceneHandle
   canvas.style.background = gradient;
   let disposed = false;
   return {
+    setActive() {},
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -590,7 +594,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
   const scene = SCENE_MAP.get(id);
   if (!scene) {
     console.error(`[parallax-live] unknown scene id: "${id}"`);
-    return { dispose() {} };
+    return { setActive() {}, dispose() {} };
   }
 
   const gl = canvas.getContext("webgl2", CONTEXT_ATTRIBUTES);
@@ -622,6 +626,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
 
   let disposed = false;
   let contextLost = false;
+  let hostActive = true;
   let rafId = 0;
   let elapsed = INITIAL_TIME_SEC;
   let lastDrawMs = 0;
@@ -672,6 +677,8 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
     if (vao) gl.bindVertexArray(null);
   };
 
+  const canRun = (): boolean => !disposed && !contextLost && hostActive && !document.hidden && !isReducedMotion();
+
   const stopLoop = () => {
     if (rafId !== 0) {
       cancelAnimationFrame(rafId);
@@ -681,7 +688,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
 
   const tick = (now: number) => {
     rafId = 0;
-    if (disposed || contextLost || document.hidden || isReducedMotion()) {
+    if (!canRun()) {
       return;
     }
     if (lastDrawMs > 0 && now - lastDrawMs < MIN_FRAME_MS) {
@@ -697,7 +704,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
   };
 
   const schedule = () => {
-    if (disposed || contextLost || document.hidden || isReducedMotion()) {
+    if (!canRun()) {
       stopLoop();
       return;
     }
@@ -708,9 +715,10 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
   };
 
   const onVisibilityChange = () => {
-    if (document.hidden) {
+    if (!canRun()) {
       stopLoop();
-    } else if (!isReducedMotion()) {
+    } else {
+      drawFrame();
       schedule();
     }
   };
@@ -770,6 +778,11 @@ export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanVie
   schedule();
 
   return {
+    setActive(active: boolean) {
+      if (hostActive === active) return;
+      hostActive = active;
+      onVisibilityChange();
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
