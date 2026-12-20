@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.4.1 — 2026-12-20
+- **CI test fix:** Updated `proxy.rs` unit-test fixtures and golden key hash for `PROXY_VERSION = 2` and direct rotation/SAR validation so Windows, macOS, and Ubuntu release workflows pass cleanly.
+
 ## v0.4.0 — 2026-12-20
 Smooth multi-screen playback and lower RAM/CPU for large (50–100 MB+) live wallpapers (closes #14 via 3-way reviewed PR #15):
 - **Per-monitor occlusion & session-lock auto-pause (`desktop/occlusion.rs`, `live.rs`, `live.ts`, `scenes.ts`):** Pure-Rust rect-union coverage checks against `DWMWA_EXTENDED_FRAME_BOUNDS` (filtering out cloaked, minimized, transparent, toolwindow, non-opaque layered, and shell windows) plus independent `WTSQuerySessionInformationW` lock detection; pauses covered displays after 2 consecutive covered samples (~500 ms) and resumes immediately on uncover (≤250 ms) via host-side `eval` with zero Tauri IPC capabilities on live windows, pausing both videos and WebGL2 scenes while preserving painted frames.

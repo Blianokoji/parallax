@@ -793,7 +793,7 @@ fn check_output(json: &str, expect: Expect, src: &VideoInfo, fps: f64) -> Result
                 return Err(format!("size {}x{}, expected {w}x{h}", out.coded_width, out.coded_height));
             }
             if out.rotation != 0 || (out.sar - 1.0).abs() > 0.01 {
-                return Err(format!("rotation {}° / SAR {:.3}: expected upright square pixels", out.rotation, out.sar));
+                return Err(format!("not square, upright pixels (rotation {}°, SAR {:.3})", out.rotation, out.sar));
             }
         }
         Expect::Copy => {
@@ -801,7 +801,7 @@ fn check_output(json: &str, expect: Expect, src: &VideoInfo, fps: f64) -> Result
                 return Err(format!("size {}x{}, expected {}x{}", out.coded_width, out.coded_height, src.coded_width, src.coded_height));
             }
             if out.rotation != src.rotation || (out.sar - src.sar).abs() > 0.01 {
-                return Err(format!("rotation {}° / SAR {:.3}, source {}° / {:.3}", out.rotation, out.sar, src.rotation, src.sar));
+                return Err(format!("displays as rotation {}° / SAR {:.3}, source {}° / {:.3}", out.rotation, out.sar, src.rotation, src.sar));
             }
         }
     }
@@ -1452,12 +1452,12 @@ mod tests {
 
     #[test]
     fn copied_outputs_keep_the_sources_size_rotation_and_pixel_aspect() {
-        let sideways = with(|i| (i.width, i.height, i.coded_width, i.coded_height, i.duration) = (1080, 1920, 1920, 1080, 10.0));
+        let sideways = with(|i| (i.width, i.height, i.coded_width, i.coded_height, i.rotation, i.duration) = (1080, 1920, 1920, 1080, 270, 10.0));
         let rotated = r#","side_data_list":[{"rotation":-90}]"#;
         assert!(check_output(&out_json(1920, 1080, 10.0, rotated), Expect::Copy, &sideways, 30.0).is_ok());
         assert!(check_output(&out_json(1920, 1080, 10.0, ""), Expect::Copy, &sideways, 30.0).unwrap_err().contains("displays as"), "rotation was lost");
         assert!(check_output(&out_json(1280, 720, 10.0, rotated), Expect::Copy, &sideways, 30.0).unwrap_err().contains("size 1280x720"));
-        let anamorphic = with(|i| (i.width, i.height, i.coded_width, i.coded_height, i.duration) = (1920, 1080, 1440, 1080, 10.0));
+        let anamorphic = with(|i| (i.width, i.height, i.coded_width, i.coded_height, i.sar, i.duration) = (1920, 1080, 1440, 1080, 4.0 / 3.0, 10.0));
         assert!(check_output(&out_json(1440, 1080, 10.0, r#","sample_aspect_ratio":"4:3""#), Expect::Copy, &anamorphic, 30.0).is_ok());
         assert!(check_output(&out_json(1440, 1080, 10.0, ""), Expect::Copy, &anamorphic, 30.0).unwrap_err().contains("displays as"), "pixel aspect was lost");
     }
@@ -1487,7 +1487,7 @@ mod tests {
         let base = proxy_key("C:\\v\\a.mp4", 100, 5, &single(1920, 1080), Fit::Cover);
         assert_eq!(base, proxy_key("C:\\v\\a.mp4", 100, 5, &single(1920, 1080), Fit::Cover));
         assert_eq!(base.len(), 16);
-        assert_eq!(base, "78630c62eaa8ff60", "keys must not drift between builds: update PROXY_VERSION deliberately");
+        assert_eq!(base, "cc8961a5174d8de1", "keys must not drift between builds: update PROXY_VERSION deliberately");
         let span = TargetSpec::span(r(0, 0, 3840, 1080), &[r(0, 0, 1920, 1080), r(1920, 0, 1920, 1080)]);
         let variants = [
             proxy_key("C:\\v\\b.mp4", 100, 5, &single(1920, 1080), Fit::Cover),
