@@ -12,6 +12,7 @@ const P: Record<string, string> = {
   wave: '<path d="M3 15c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3 2.5 3 3 3"/><path d="M3 10c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3 2.5 3 3 3" opacity=".55"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   star: '<path d="m12 4 2.3 4.9 5.2.6-3.9 3.6 1.1 5.2L12 15.7l-4.7 2.6 1.1-5.2-3.9-3.6 5.2-.6Z"/>',
+  span: '<rect x="2.5" y="5.5" width="19" height="13" rx="1.5"/><path d="M12 5.5v13" stroke-dasharray="2.2 2.2"/>',
 };
 
 export function icon(name: keyof typeof P, cls = "icon"): string {

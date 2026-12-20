@@ -348,20 +348,20 @@ p { margin: 0; }
 
 /* "Span displays" brackets: dimension-chain rules under (or beside) compatible runs,
    ticked where members meet. Overlapping candidates sit on separate rows. */
-.spans-layer { position: absolute; inset: 0; pointer-events: none; }
+.spans-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
 .span-bracket {
   position: absolute; pointer-events: auto; padding: 0; background: none; border: 0; border-radius: 2px;
-  color: var(--ink-3); --rule: var(--line-2);
+  color: var(--ink); --rule: #4a5260;
   transition: color 0.15s;
 }
-.span-bracket.horizontal { height: 16px; }
-.span-bracket.vertical { width: 16px; }
-.span-bracket:hover { color: var(--ink); --rule: #5a626e; }
-.span-bracket.is-active { color: var(--ink-2); }
+.span-bracket.horizontal { height: 26px; }
+.span-bracket.vertical { width: 26px; }
+.span-bracket:hover { color: var(--ink); --rule: #747e8e; }
+.span-bracket.is-active { --rule: #5f6c7c; }
 .span-bracket.is-selected { color: var(--red-ink); --rule: var(--red); }
 .span-bracket .rule { position: absolute; border-color: var(--rule); border-style: solid; }
-.span-bracket.horizontal .rule { left: 0; right: 0; top: 4px; height: 8px; border-width: 0 1px; }
-.span-bracket.vertical .rule { top: 0; bottom: 0; left: 4px; width: 8px; border-width: 1px 0; }
+.span-bracket.horizontal .rule { left: 0; right: 0; top: 9px; height: 8px; border-width: 0 1px; }
+.span-bracket.vertical .rule { top: 0; bottom: 0; left: 9px; width: 8px; border-width: 1px 0; }
 .span-bracket .rule::before { content: ""; position: absolute; background: var(--rule); }
 .span-bracket.horizontal .rule::before { left: 0; right: 0; top: 50%; height: 1px; }
 .span-bracket.vertical .rule::before { top: 0; bottom: 0; left: 50%; width: 1px; }
@@ -370,16 +370,36 @@ p { margin: 0; }
 .span-bracket.vertical .rule i { top: var(--at); left: 0; right: 0; height: 1px; }
 .span-bracket .lbl {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  display: inline-flex; align-items: center; gap: 5px; padding: 0 6px;
-  background: var(--ground); font-size: 11px; line-height: 14px; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+  background: var(--raise); border: 1px solid var(--line-2); border-radius: var(--r);
+  font-size: 12px; font-weight: 500; line-height: 16px; white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
+.span-bracket:hover .lbl { background: #20252d; border-color: #6a7382; }
+.span-bracket.is-selected .lbl { background: var(--red-wash); border-color: var(--red); color: var(--red-ink); }
 .span-bracket.vertical .lbl { transform: translate(-50%, -50%) rotate(90deg); }
-.span-bracket .lbl .mono { font-size: 11px; }
+.span-bracket .lbl .mono { font-size: 11.5px; color: var(--ink-2); }
+.span-bracket.is-selected .lbl .mono { color: var(--red-ink); }
 .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--live); }
 
 /* inspector */
 .part-of { margin-top: -8px; color: var(--ink-2); font-size: 13px; }
 .part-of b { color: var(--ink); font-weight: 500; }
+.part-of-link {
+  padding: 0; background: none; border: 0; color: var(--ink); font-weight: 500;
+  text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px;
+}
+.part-of-link:hover { color: var(--red-ink); text-decoration-color: var(--red); }
+.span-offer { display: flex; flex-direction: column; gap: 6px; }
+.span-offer-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  padding: 7px 10px; background: var(--raise); border: 1px solid var(--line-2); border-radius: var(--r);
+  color: var(--ink); font-size: 12.5px; font-weight: 500; text-align: left;
+  transition: background 0.15s, border-color 0.15s;
+}
+.span-offer-btn:hover { background: #20252d; border-color: #6a7382; }
+.span-offer-btn .span-offer-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.span-offer-btn .mono { font-size: 11px; color: var(--ink-2); flex: none; }
 .spec .wide { grid-column: 1 / -1; }
 .spec .member { display: flex; justify-content: space-between; gap: 10px; }
 .spec .member + .member { margin-top: 3px; }

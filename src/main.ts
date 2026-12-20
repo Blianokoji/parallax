@@ -275,11 +275,12 @@ function renderMap() {
   }
   const levels = bracketLevels(state.spans);
   const rows = (axis: SpanGroup["axis"]) => Math.max(0, ...state.spans.filter((g) => g.axis === axis).map((g) => (levels.get(g.id) ?? 0) + 1));
-  const ROW = 20;
+  const ROW = 34;
   const minX = Math.min(...ms.map((m) => m.x)), minY = Math.min(...ms.map((m) => m.y));
   const maxX = Math.max(...ms.map((m) => m.x + m.width)), maxY = Math.max(...ms.map((m) => m.y + m.height));
-  const pad = { x: 56, top: 44, bottom: 30 + rows("horizontal") * ROW, right: rows("vertical") * ROW };
+  const pad = { x: 56, top: 44, bottom: 26 + rows("horizontal") * ROW, right: rows("vertical") * ROW };
   const box = drawing.getBoundingClientRect();
+  if (box.width < 40 || box.height < 40) return;
   const s = Math.min((box.width - pad.x * 2 - pad.right) / (maxX - minX), (box.height - pad.top - pad.bottom) / (maxY - minY));
   const offX = (box.width - pad.right - (maxX - minX) * s) / 2, offY = pad.top + (box.height - pad.top - pad.bottom - (maxY - minY) * s) / 2;
   const at = (r: Rect) => ({ left: offX + (r.x - minX) * s, top: offY + (r.y - minY) * s, width: r.width * s, height: r.height * s });
@@ -395,7 +396,7 @@ function renderMap() {
       if (!m) return [];
       return [horizontal ? ((m.x - sp.bounds.x) / sp.bounds.width) * 100 : ((m.y - sp.bounds.y) / sp.bounds.height) * 100];
     });
-    b.innerHTML = `<span class="rule" aria-hidden="true">${seams.map((p) => `<i style="--at:${p.toFixed(3)}%"></i>`).join("")}</span><span class="lbl">${active && !active.suspended ? '<span class="live-dot" aria-hidden="true"></span>' : ""}Span <span class="mono">${esc(sp.ratio)}</span></span>`;
+    b.innerHTML = `<span class="rule" aria-hidden="true">${seams.map((p) => `<i style="--at:${p.toFixed(3)}%"></i>`).join("")}</span><span class="lbl">${active && !active.suspended ? '<span class="live-dot" aria-hidden="true"></span>' : icon("span", "icon tiny")}Span ${sp.monitorIds.length} displays <span class="mono">${esc(sp.ratio)}</span></span>`;
     b.addEventListener("click", () => selectTarget(sp.id));
     spansLayer.append(b);
   }
@@ -627,6 +628,7 @@ function renderInspector() {
   }
   const owner = owningSpan(m.id);
   const ownerLabel = owner ? spanLabel(owner[0], owner[1]) : "";
+  const spanCandidates = owner ? [] : state.spans.filter((sp) => sp.monitorIds.includes(m.id));
   const current: Assignment | SpanAssignment | undefined = state.assignments[m.id] ?? (owner && !owner[1].suspended ? owner[1] : undefined);
   const shown = state.preview ?? current?.item ?? null;
   const isScene = shown?.kind === "scene";
@@ -638,13 +640,26 @@ function renderInspector() {
       <h2>${esc(displayName(m))}</h2>
       ${m.primary ? '<span class="chip">Main display</span>' : ""}
     </div>
-    ${owner ? `<p class="part-of">Part of <b>${esc(ownerLabel)}</b>${owner[1].suspended ? ' · <span class="dim">suspended</span>' : ""}</p>` : ""}
+    ${owner ? `<p class="part-of">Part of <button type="button" class="part-of-link" id="open-owner-span">${esc(ownerLabel)}</button>${owner[1].suspended ? ' · <span class="dim">suspended</span>' : ""}</p>` : ""}
     <dl class="spec">
       <div><dt>Resolution</dt><dd class="mono">${fmt(m.width)} × ${fmt(m.height)}</dd></div>
       <div><dt>Ratio</dt><dd class="mono">${m.ratio}</dd></div>
       <div><dt>Orientation</dt><dd>${m.orientation[0].toUpperCase() + m.orientation.slice(1)}</dd></div>
       <div><dt>Scale</dt><dd class="mono">${Math.round(m.scale * 100)}%</dd></div>
     </dl>
+    ${
+      spanCandidates.length
+        ? `<section class="span-offer" aria-label="Ultrawide span">
+            <h3 class="field-label">Ultrawide span</h3>
+            ${spanCandidates
+              .map(
+                (sp) =>
+                  `<button type="button" class="span-offer-btn" data-span-id="${esc(sp.id)}"><span class="span-offer-name">${icon("span", "icon tiny")}<span>Span ${esc(sp.label)}</span></span><span class="mono">${fmt(sp.bounds.width)}×${fmt(sp.bounds.height)} · ${esc(sp.ratio)}</span></button>`,
+              )
+              .join("")}
+          </section>`
+        : ""
+    }
     ${currentCard(current)}
     <div class="preview" style="--ar:${m.width / m.height}" id="preview"></div>
     <div class="selection">
@@ -684,6 +699,10 @@ function renderInspector() {
   $("#apply").addEventListener("click", () => shown && applyItem(shown));
   el.querySelector("#clear")?.addEventListener("click", clearLive);
   el.querySelector("#split")?.addEventListener("click", () => owner && splitSpan(owner[0]));
+  el.querySelector("#open-owner-span")?.addEventListener("click", () => owner && selectTarget(owner[0]));
+  el.querySelectorAll<HTMLButtonElement>("[data-span-id]").forEach((btn) =>
+    btn.addEventListener("click", () => btn.dataset.spanId && selectTarget(btn.dataset.spanId)),
+  );
 }
 
 function renderSpanInspector(el: HTMLElement, sp: SpanGroup) {

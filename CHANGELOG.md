@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.3.1 — 2026-12-20
+- **Spanning UI discoverability:** Upgraded the monitor-map span bracket from a faint grey hairline into a crisp drafting-sheet interactive pill (`Span N displays · 32:9`) sitting above selected screens, added an **Ultrawide span** quick-action card right inside the display Inspector whenever a selected display can span with neighbors, and linked `Part of ...` back to the span Inspector.
+
 ## v0.3.0 — 2026-12-20
 Ultrawide & multi-screen wallpaper spanning plus source-available IP-protecting licensing (closes #11 and #12 via PR #13):
 - **Automatic span group detection (#11):** Detects compatible adjacent rows or columns of displays (same orientation, `0–16 px` seam gap, `>= 85%` shared edge, `>= 85%` resolution match & common cross-axis band, excluding non-member occlusions), exposing contiguous runs (`2+` displays including sub-runs) with stable canonical `span:` IDs and familiar ratio labels (`21:9`, `32:9`, `48:9`).

@@ -309,6 +309,19 @@ mod tests {
     }
 
     #[test]
+    fn negative_origin_dual_1080p_windows_device_ids_detect_span() {
+        let mut d5 = describe(0, Some(r"\\.\DISPLAY5"), 0, 0, 1920, 1080, 1.0, true);
+        d5.id = r"\\?\DISPLAY#GSM5C89#5&2518f9bb&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into();
+        let mut d6 = describe(1, Some(r"\\.\DISPLAY6"), -1920, 0, 1920, 1080, 1.0, false);
+        d6.id = r"\\?\DISPLAY#GSM5C89#5&2518f9bb&0&UID4356#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into();
+        let spans = detect_spans(&[d5, d6]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].label, "Display 6 + Display 5");
+        assert_eq!(spans[0].bounds, Rect { x: -1920, y: 0, width: 3840, height: 1080 });
+        assert_eq!((spans[0].ratio.as_str(), spans[0].ratio_query.as_deref()), ("32:9", Some("32x9")));
+    }
+
+    #[test]
     fn three_aligned_screens_offer_triple_and_both_pairs() {
         let ms = [mon("DISPLAY3", 3840, 0, 1920, 1080), mon("DISPLAY1", 0, 0, 1920, 1080), mon("DISPLAY2", 1920, 0, 1920, 1080)];
         let spans = detect_spans(&ms);
