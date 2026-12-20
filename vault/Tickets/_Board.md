@@ -19,3 +19,4 @@ tags: [tickets]
 | 13 | [[13 Additional wallpaper sources]] | #5 | #10 | Sol | Sonnet | — | done |
 | 14 | [[14 Ultrawide multi-screen spanning]] | #11 | #13 | Opus | Neon | — | done |
 | 15 | [[15 PolyForm Noncommercial license and CLA]] | #12 | #13 | Opus | Neon | — | done |
+| 16 | [[16 Large live video lag and memory fix]] | #14 | — | Sonnet | Opus + Sol + Neon | — | in-progress |
