@@ -546,7 +546,10 @@ fn get_optimize_live_videos(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-fn set_optimize_live_videos(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+async fn set_optimize_live_videos(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+    // Serialized with apply / swap_in: a toggle can't land between a swap's checks and its commit.
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
     {
         let mut store = lock(&state);
         let previous = std::mem::replace(&mut store.data.optimize_live_videos, enabled);
@@ -615,10 +618,12 @@ async fn open_video(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit) -> Cm
 /// Queues `job` behind the display's current (original) window, or swaps a finished proxy in.
 fn queue_job(app: &AppHandle, job: proxy::Job) {
     let proxies = app.state::<proxy::Proxies>();
-    if let Some(files) = job.ready(proxies.dir()) {
+    if job.ready(proxies.dir()).is_some() {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { swap_in(&app, &job, files).await });
-    } else if !proxy::tools_available() {
+        tauri::async_runtime::spawn(async move { swap_in(&app, &job).await });
+    } else if proxy::tools_checked() == Some(false) {
+        // Never spawns the tool check here (callers hold the operations lock); until it has
+        // run, the worker finds out and reports `Unavailable` itself.
         emit_proxy(app, &job.target, &job.item_id, "unavailable");
     } else if job.failed(proxies.dir()) {
         emit_proxy(app, &job.target, &job.item_id, "failed");
@@ -656,28 +661,58 @@ fn queue_active_videos(app: &AppHandle) {
     }
 }
 
-/// Whether `job` still describes what the display shows: same video and fit, same geometry,
-/// optimization still on. Hold the operations lock.
-fn job_is_current(app: &AppHandle, job: &proxy::Job) -> bool {
-    let monitor = matches!(job.spec, proxy::TargetSpec::Single { .. }).then(|| find_monitor(app, &job.target).ok()).flatten();
+/// The live topology a job targets, resolved fresh: its members in physical order.
+struct JobTarget {
+    members: Vec<Monitor>,
+    group: Option<SpanGroup>,
+}
+
+impl JobTarget {
+    fn ids(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.id.clone()).collect()
+    }
+}
+
+/// Whether `job` still describes what is shown, judged against `monitors` as they are now:
+/// optimization on; the same video and fit assigned; for a display, the same size; for a span,
+/// the same member ids in the same order at the same rectangles and union bounds, both
+/// as stored and as detected; and the source file unchanged (the key is recomputed from it).
+fn verify_job(job: &proxy::Job, optimize: bool, single: Option<&Assignment>, span: Option<&SpanAssignment>, monitors: &[Monitor]) -> Option<JobTarget> {
+    if !optimize {
+        return None;
+    }
+    let target = match &job.spec {
+        proxy::TargetSpec::Single { width, height } => {
+            single.filter(|a| a.item.id == job.item_id && a.item.kind == Kind::Video && a.fit == job.fit)?;
+            let mon = monitors.iter().find(|m| m.id == job.target).filter(|m| (m.width, m.height) == (*width, *height))?;
+            JobTarget { members: vec![mon.clone()], group: None }
+        }
+        proxy::TargetSpec::Span { .. } => {
+            let stored = span.filter(|s| !s.suspended && s.item.id == job.item_id && s.item.kind == Kind::Video && s.fit == job.fit)?;
+            let group = monitors::detect_spans(monitors).into_iter().find(|g| g.id == job.target)?;
+            let members = members_of(&group, monitors).ok()?;
+            let rects: Vec<Rect> = members.iter().map(monitors::rect_of).collect();
+            let fresh = stored.monitor_ids == group.monitor_ids && stored.bounds == group.bounds && stored.rects == rects;
+            (fresh && proxy::TargetSpec::span(group.bounds, &rects) == job.spec).then_some(())?;
+            JobTarget { members, group: Some(group) }
+        }
+    };
+    let unchanged = proxy::Job::new(&job.target, &job.item_id, &job.src, job.spec.clone(), job.fit).is_some_and(|now| now.key == job.key);
+    unchanged.then_some(target)
+}
+
+/// [`verify_job`] against the live store and display layout. Hold the operations lock.
+fn resolve_job(app: &AppHandle, job: &proxy::Job) -> Option<JobTarget> {
+    let monitors = monitors::list(app).ok()?;
     let state = app.state::<AppState>();
     let store = lock(&state);
     let data = &store.data;
-    data.optimize_live_videos
-        && match &job.spec {
-            proxy::TargetSpec::Single { width, height } => {
-                monitor.is_some_and(|m| (m.width, m.height) == (*width, *height))
-                    && data.assignments.get(&job.target).is_some_and(|a| a.item.id == job.item_id && a.item.kind == Kind::Video && a.fit == job.fit)
-            }
-            proxy::TargetSpec::Span { .. } => data
-                .span_assignments
-                .get(&job.target)
-                .is_some_and(|s| !s.suspended && s.item.id == job.item_id && s.item.kind == Kind::Video && s.fit == job.fit && proxy::TargetSpec::span(s.bounds, &s.rects) == job.spec),
-        }
+    verify_job(job, data.optimize_live_videos, data.assignments.get(&job.target), data.span_assignments.get(&job.target), &monitors)
 }
 
-/// Builds hidden live windows that stream the finished proxies for `job`.
-async fn stage_proxy(app: &AppHandle, job: &proxy::Job, routes: &[String]) -> CmdResult<Vec<live::Staged>> {
+/// Builds hidden live windows that stream the finished proxies for `job`. A span keeps its
+/// session's clock epoch (`epoch_ms`) so playback doesn't jump when the proxies take over.
+async fn stage_proxy(app: &AppHandle, job: &proxy::Job, target: &JobTarget, routes: &[String], epoch_ms: u64) -> CmdResult<Vec<live::Staged>> {
     let state = app.state::<AppState>();
     let stored = {
         let store = lock(&state);
@@ -688,40 +723,50 @@ async fn stage_proxy(app: &AppHandle, job: &proxy::Job, routes: &[String]) -> Cm
     };
     let mut item = stored.ok_or("The wallpaper changed.")?;
     item.src = job.src.to_string_lossy().into_owned();
-    match &job.spec {
-        proxy::TargetSpec::Single { .. } => {
-            let mon = find_monitor(app, &job.target)?;
-            Ok(vec![live::stage_open(app, &mon, &item, job.fit, Some(&routes[0])).await?])
-        }
-        proxy::TargetSpec::Span { .. } => {
-            let monitors = monitors::list(app)?;
-            let group = monitors::detect_spans(&monitors).into_iter().find(|g| g.id == job.target).ok_or("The span's displays changed.")?;
-            let members = members_of(&group, &monitors)?;
-            let places: Vec<(Monitor, live::SpanPlace)> = members
+    match (&job.spec, &target.group) {
+        (proxy::TargetSpec::Single { .. }, _) => Ok(vec![live::stage_open(app, &target.members[0], &item, job.fit, Some(&routes[0])).await?]),
+        (proxy::TargetSpec::Span { .. }, Some(group)) => {
+            let places: Vec<(Monitor, live::SpanPlace)> = target
+                .members
                 .iter()
                 .map(|m| (m.clone(), live::SpanPlace { x: i64::from(m.x) - i64::from(group.bounds.x), y: i64::from(m.y) - i64::from(group.bounds.y), width: group.bounds.width, height: group.bounds.height }))
                 .collect();
-            live::stage_span(app, &places, &item, job.fit, now_ms(), Some(routes)).await
+            live::stage_span(app, &places, &item, job.fit, epoch_ms, Some(routes)).await
         }
+        (proxy::TargetSpec::Span { .. }, None) => Err("The span's displays changed.".into()),
     }
 }
 
 /// Replaces a display's original-video window with one streaming its finished proxy, with no
 /// blank frame: the new window is staged beneath the old one, given [`SETTLE`] to paint its
 /// first frame while other work may run, and only then published (which destroys the old one).
-async fn swap_in(app: &AppHandle, job: &proxy::Job, files: Vec<PathBuf>) {
+///
+/// Everything is decided under the operations lock, twice: before staging (is this job still
+/// what is shown, against fresh topology and the source file; is the proxy already showing;
+/// which windows would it replace) and after the settle (is all of that still true, and are
+/// those very windows still the ones published). If not, the staged windows are discarded.
+/// The routes stay pinned by the registry from before staging until publish or discard.
+async fn swap_in(app: &AppHandle, job: &proxy::Job) {
     let registry = app.state::<live::LiveWindows>();
     let media = app.state::<Media>();
     let routes = job.routes();
-    let register = || routes.iter().zip(&files).for_each(|(route, file)| media.register_proxy(route, file.clone()));
-    let staged = {
+    let (staged, ids, replaced) = {
         let _operation = registry.operations.lock().await;
-        if !job_is_current(app, job) {
+        let Some(target) = resolve_job(app, job) else { return };
+        let Some(files) = job.ready(app.state::<proxy::Proxies>().dir()) else { return };
+        let ids = target.ids();
+        let replaced = registry.current(&ids);
+        if live::serves(&replaced, &routes) {
+            emit_proxy(app, &job.target, &job.item_id, "ready");
             return;
         }
-        register();
-        match stage_proxy(app, job, &routes).await {
-            Ok(staged) => staged,
+        for (route, file) in routes.iter().zip(files) {
+            proxy::touch(&file);
+            media.register_proxy(route, file);
+        }
+        let epoch_ms = live::shared_epoch(&replaced).unwrap_or_else(now_ms);
+        match stage_proxy(app, job, &target, &routes, epoch_ms).await {
+            Ok(staged) => (staged, ids, replaced),
             Err(e) => {
                 logging::log(&format!("Stage optimized video for {}: {e}", job.target));
                 emit_proxy(app, &job.target, &job.item_id, "failed");
@@ -731,11 +776,11 @@ async fn swap_in(app: &AppHandle, job: &proxy::Job, files: Vec<PathBuf>) {
     };
     tokio::time::sleep(SETTLE).await;
     let _operation = registry.operations.lock().await;
-    if !job_is_current(app, job) {
+    let unchanged = resolve_job(app, job).is_some_and(|target| target.ids() == ids) && registry.current(&ids) == replaced;
+    if !unchanged {
         live::discard(staged);
         return;
     }
-    register(); // an unrelated change may have evicted the routes while this settled
     live::publish_all(app, staged);
     emit_proxy(app, &job.target, &job.item_id, "ready");
     drop(_operation);
@@ -750,11 +795,12 @@ fn on_proxy_event(app: &AppHandle, job: &proxy::Job, event: proxy::Event) {
     use proxy::{Event, Outcome};
     match event {
         Event::Optimizing => emit_proxy(app, &job.target, &job.item_id, "optimizing"),
-        Event::Finished(Outcome::Ready(files)) => {
+        Event::Finished(Outcome::Ready(_)) => {
             let (app, job) = (app.clone(), job.clone());
-            tauri::async_runtime::spawn(async move { swap_in(&app, &job, files).await });
+            tauri::async_runtime::spawn(async move { swap_in(&app, &job).await });
         }
         Event::Finished(Outcome::Skipped) => emit_proxy(app, &job.target, &job.item_id, "ready"),
+        Event::Finished(Outcome::Unavailable) => emit_proxy(app, &job.target, &job.item_id, "unavailable"),
         Event::Finished(Outcome::Failed(why)) => {
             logging::log(&format!("Optimize video for {}: {why}", job.target));
             emit_proxy(app, &job.target, &job.item_id, "failed");
@@ -763,9 +809,15 @@ fn on_proxy_event(app: &AppHandle, job: &proxy::Job, event: proxy::Event) {
     }
 }
 
-/// Keeps `$APPCACHE/proxies` within budget; what live windows stream is never removed.
+/// Keeps `$APPCACHE/proxies` within budget; what live windows stream, or are about to, is
+/// never removed. Runs under the operations lock, so it can't interleave with an apply or
+/// swap that is registering, staging or publishing a proxy: the keep set it computes is the
+/// set those operations would otherwise be racing against.
 async fn prune_proxies(app: &AppHandle) {
-    let keep: HashSet<PathBuf> = app.state::<live::LiveWindows>().routes().iter().filter_map(|route| app.state::<Media>().lookup(route)).collect();
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
+    let media = app.state::<Media>();
+    let keep: HashSet<PathBuf> = registry.routes().iter().filter_map(|route| media.lookup(route)).collect();
     let dir = app.state::<proxy::Proxies>().dir().to_path_buf();
     let _ = tauri::async_runtime::spawn_blocking(move || proxy::prune(&dir, &keep)).await;
 }
@@ -1443,6 +1495,8 @@ pub fn run() {
             let proxy_handle = app.handle().clone();
             app.manage(proxy::Proxies::start(app.path().app_cache_dir()?.join("proxies"), move |job, event| on_proxy_event(&proxy_handle, job, event)));
             live::spawn_watcher(app.handle().clone());
+            // Spawning ffmpeg/ffprobe for the first time must not happen under a lock others wait on.
+            tauri::async_runtime::spawn_blocking(proxy::warm_tools);
             setup_tray(app.handle())?;
             if !std::env::args().any(|arg| arg == "--autostart") {
                 show_main(app.handle());
@@ -1549,6 +1603,113 @@ mod tests {
         let data = config::Config { local: vec![item("local", Kind::Image, "local-0", &path)], ..Default::default() };
         std::fs::remove_file(&path).unwrap();
         assert!(authorize_in(&data, &item("local", Kind::Image, "local-0", &path)).unwrap_err().contains("moved or deleted"));
+    }
+
+    // ----- verifying an optimization job against fresh topology -----
+
+    fn displays(second_y: i32) -> Vec<Monitor> {
+        vec![monitors::describe(0, None, 0, 0, 1920, 1080, 1.0, true), monitors::describe(1, None, 1920, second_y, 1920, 1080, 1.0, false)]
+    }
+
+    fn video(id: &str) -> Item {
+        item("local", Kind::Video, id, "C:/v/a.mp4")
+    }
+
+    fn clip(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("parallax-verify-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"original bytes").unwrap();
+        path
+    }
+
+    fn single_job(src: &Path, w: u32, h: u32) -> proxy::Job {
+        proxy::Job::new("Display 1@0,0", "local-1", src, proxy::TargetSpec::Single { width: w, height: h }, Fit::Cover).unwrap()
+    }
+
+    fn shown(item: Item, fit: Fit) -> Assignment {
+        Assignment { item, fit, applied_at: 0 }
+    }
+
+    fn span_of(monitors: &[Monitor], item: Item) -> (SpanAssignment, SpanGroup) {
+        let group = monitors::detect_spans(monitors).into_iter().next().expect("two side-by-side displays span");
+        let rects: Vec<Rect> = group.monitor_ids.iter().map(|id| monitors::rect_of(monitors.iter().find(|m| &m.id == id).unwrap())).collect();
+        let stored = SpanAssignment {
+            item,
+            fit: Fit::Cover,
+            applied_at: 0,
+            monitor_ids: group.monitor_ids.clone(),
+            axis: group.axis,
+            bounds: group.bounds,
+            rects,
+            generation: None,
+            fallbacks: BTreeMap::new(),
+            system_wallpapers: BTreeMap::new(),
+            suspended: false,
+        };
+        (stored, group)
+    }
+
+    #[test]
+    fn a_single_display_job_is_current_only_for_the_same_video_fit_size_and_file() {
+        let src = clip("single.mp4");
+        let monitors = displays(0);
+        let job = single_job(&src, 1920, 1080);
+        let a = shown(video("local-1"), Fit::Cover);
+        let ids = verify_job(&job, true, Some(&a), None, &monitors).map(|t| t.ids());
+        assert_eq!(ids, Some(vec!["Display 1@0,0".to_string()]));
+        assert!(verify_job(&job, false, Some(&a), None, &monitors).is_none(), "optimization was turned off");
+        assert!(verify_job(&job, true, None, None, &monitors).is_none(), "nothing is assigned any more");
+        assert!(verify_job(&job, true, Some(&shown(video("local-2"), Fit::Cover)), None, &monitors).is_none(), "another video");
+        assert!(verify_job(&job, true, Some(&shown(video("local-1"), Fit::Contain)), None, &monitors).is_none(), "another fit");
+        assert!(verify_job(&job, true, Some(&shown(item("local", Kind::Scene, "local-1", "aurora"), Fit::Cover)), None, &monitors).is_none(), "not a video");
+        let resized = vec![monitors::describe(0, None, 0, 0, 2560, 1440, 1.0, true)];
+        assert!(verify_job(&job, true, Some(&a), None, &resized).is_none(), "a resized display");
+        assert!(verify_job(&single_job(&src, 2560, 1440), true, Some(&a), None, &monitors).is_none(), "the job was made for another size");
+        assert!(verify_job(&job, true, Some(&a), None, &[]).is_none(), "the display is gone");
+        // The source fingerprint (path, size, mtime) is part of the check.
+        std::fs::write(&src, b"replaced with something longer").unwrap();
+        assert!(verify_job(&job, true, Some(&a), None, &monitors).is_none(), "the file changed under the job");
+        std::fs::remove_file(&src).unwrap();
+        assert!(verify_job(&job, true, Some(&a), None, &monitors).is_none(), "the file is gone");
+    }
+
+    #[test]
+    fn a_span_job_needs_the_same_ordered_members_rects_union_item_fit_and_file() {
+        let src = clip("span.mp4");
+        let monitors = displays(0);
+        let (stored, group) = span_of(&monitors, video("local-1"));
+        let rects = stored.rects.clone();
+        let make = |id: &str, rects: &[Rect], bounds: Rect| proxy::Job::new(id, "local-1", &src, proxy::TargetSpec::span(bounds, rects), Fit::Cover).unwrap();
+        let job = make(&group.id, &rects, group.bounds);
+        let ids = verify_job(&job, true, None, Some(&stored), &monitors).map(|t| t.ids());
+        assert_eq!(ids, Some(group.monitor_ids.clone()));
+
+        assert!(verify_job(&job, false, None, Some(&stored), &monitors).is_none());
+        assert!(verify_job(&job, true, None, None, &monitors).is_none());
+        let mut suspended = stored.clone();
+        suspended.suspended = true;
+        assert!(verify_job(&job, true, None, Some(&suspended), &monitors).is_none());
+        let mut other_item = stored.clone();
+        other_item.item = video("local-2");
+        assert!(verify_job(&job, true, None, Some(&other_item), &monitors).is_none());
+        let mut other_fit = stored.clone();
+        other_fit.fit = Fit::Fill;
+        assert!(verify_job(&job, true, None, Some(&other_fit), &monitors).is_none());
+        // Member order matters.
+        let mut reordered = stored.clone();
+        reordered.monitor_ids.reverse();
+        assert!(verify_job(&job, true, None, Some(&reordered), &monitors).is_none());
+        // A member moved: the stored layout, the job's spec and the fresh layout all differ.
+        let moved = displays(40);
+        assert!(verify_job(&job, true, None, Some(&stored), &moved).is_none(), "fresh topology moved a member");
+        let (restored, regroup) = span_of(&moved, video("local-1"));
+        assert!(verify_job(&job, true, None, Some(&restored), &moved).is_none(), "the job predates the move");
+        assert!(verify_job(&make(&regroup.id, &restored.rects, regroup.bounds), true, None, Some(&restored), &moved).is_some(), "but a job for the new layout is current");
+        // The layout the job was made for is gone altogether.
+        assert!(verify_job(&job, true, None, Some(&stored), &monitors[..1]).is_none());
+        // The source file changed.
+        std::fs::write(&src, b"a different, longer file").unwrap();
+        assert!(verify_job(&job, true, None, Some(&stored), &monitors).is_none());
+        let _ = std::fs::remove_file(src);
     }
 
     #[test]

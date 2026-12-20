@@ -94,6 +94,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Builds a snapshot from independently sampled parts. Geometry (`monitors`, `windows`)
+    /// and the lock state are separate OS queries, so one failing must not poison the other:
+    /// if either geometry query failed, nothing is known to be covered (every display stays
+    /// active and every coverage streak resets) unless the session is positively locked.
+    pub fn from_parts(monitors: Option<Vec<MonitorGeometry>>, windows: Option<Vec<WindowSample>>, locked: bool) -> Self {
+        match (monitors, windows) {
+            (Some(monitors), Some(windows)) => Snapshot { monitors, windows, locked },
+            _ => Snapshot { monitors: Vec::new(), windows: Vec::new(), locked },
+        }
+    }
+
     /// For each target display rectangle: is it unable to show its wallpaper right now
     /// (session locked, or covered)? A target that matches no sampled monitor stays active.
     pub fn inactive_for(&self, targets: &[Rect]) -> Vec<bool> {
@@ -137,8 +148,9 @@ impl OcclusionTracker {
     }
 }
 
-/// Samples the desktop; `None` when it can't (not Windows, or an OS call failed), in which
-/// case nothing is paused.
+/// Samples the desktop; `None` when it can't (not Windows), in which case nothing is paused.
+/// On Windows a failed geometry query yields a snapshot that treats every display as
+/// uncovered (see [`Snapshot::from_parts`]) instead of leaving earlier verdicts in force.
 pub fn sample() -> Option<Snapshot> {
     imp::sample()
 }
@@ -169,8 +181,11 @@ mod native {
         WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
+    /// Edges are subtracted as `i64`: `right - left` overflows `i32` for far-out rectangles.
     fn rect_of(r: RECT) -> Option<Rect> {
-        (r.right > r.left && r.bottom > r.top).then(|| Rect { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 })
+        let width = u32::try_from(i64::from(r.right) - i64::from(r.left)).ok().filter(|w| *w > 0)?;
+        let height = u32::try_from(i64::from(r.bottom) - i64::from(r.top)).ok().filter(|h| *h > 0)?;
+        Some(Rect { x: r.left, y: r.top, width, height })
     }
 
     unsafe extern "system" fn collect_monitor(hmonitor: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
@@ -181,6 +196,11 @@ mod native {
             }
         }
         BOOL(1)
+    }
+
+    #[cfg(test)]
+    pub fn rect_of_for_test(r: RECT) -> Option<Rect> {
+        rect_of(r)
     }
 
     fn monitors() -> Option<Vec<MonitorGeometry>> {
@@ -240,7 +260,9 @@ mod native {
         Some(out)
     }
 
-    /// Best effort: any failure reads as unlocked.
+    /// Best effort: any failure reads as unlocked. `WTS_SESSIONSTATE_LOCK` in
+    /// `WTSINFOEX_LEVEL1.SessionFlags` is only reliable on Windows 10 and later (older
+    /// releases report the flag inverted), which is the minimum this app supports.
     fn session_locked() -> bool {
         unsafe {
             let mut buffer = windows::core::PWSTR::null();
@@ -259,7 +281,9 @@ mod native {
     }
 
     pub fn sample() -> Option<Snapshot> {
-        Some(Snapshot { monitors: monitors()?, windows: windows()?, locked: session_locked() })
+        // Each query is independent: a failed geometry query still reports a positive lock.
+        let locked = session_locked();
+        Some(Snapshot::from_parts(monitors(), windows(), locked))
     }
 }
 
@@ -438,6 +462,39 @@ mod tests {
         assert_eq!(run(&s, &mut t), [false, false], "locked pauses all");
         s.locked = false;
         assert_eq!(run(&s, &mut t), [false, true], "unlock resumes the uncovered display immediately");
+    }
+
+    #[test]
+    fn a_geometry_sampling_failure_resumes_paused_displays_but_respects_a_lock() {
+        let covered = vec![win(r(0, 0, 1920, 1040))];
+        let sampled = Snapshot::from_parts(Some(two_monitors()), Some(covered.clone()), false);
+        let mut t = OcclusionTracker::default();
+        let tick = |s: &Snapshot, t: &mut OcclusionTracker| -> Vec<bool> { ["A", "B"].iter().zip(s.inactive_for(&BOTH)).map(|(id, inactive)| t.observe(id, inactive)).collect() };
+        tick(&sampled, &mut t);
+        assert_eq!(tick(&sampled, &mut t), [false, true], "A paused by coverage");
+        // A transient failure of either geometry query: nothing is known to be covered.
+        for failed in [Snapshot::from_parts(None, Some(covered.clone()), false), Snapshot::from_parts(Some(two_monitors()), None, false), Snapshot::from_parts(None, None, false)] {
+            assert_eq!(failed.inactive_for(&BOTH), [false, false]);
+        }
+        assert_eq!(tick(&Snapshot::from_parts(None, None, false), &mut t), [true, true], "the stuck-paused display resumes at once");
+        // The coverage streak was cleared, so the display needs the full hysteresis again.
+        assert_eq!(tick(&sampled, &mut t), [true, true]);
+        assert_eq!(tick(&sampled, &mut t), [false, true]);
+        // A positively locked session pauses everything even when geometry is unavailable.
+        let locked = Snapshot::from_parts(None, None, true);
+        assert_eq!(locked.inactive_for(&BOTH), [true, true]);
+        tick(&locked, &mut t);
+        assert_eq!(tick(&locked, &mut t), [false, false]);
+        assert_eq!(tick(&Snapshot::from_parts(None, None, false), &mut t), [true, true], "and unlocking with a failing sampler resumes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_rects_are_widened_before_subtracting() {
+        use windows::Win32::Foundation::RECT;
+        let wide = native::rect_of_for_test(RECT { left: i32::MIN, top: -5, right: i32::MAX, bottom: 5 });
+        assert_eq!(wide.map(|r| (r.x, r.width, r.height)), Some((i32::MIN, u32::MAX, 10)));
+        assert!(native::rect_of_for_test(RECT { left: 5, top: 0, right: 5, bottom: 10 }).is_none());
     }
 
     /// Sampling the real desktop must not fail or report nonsense.

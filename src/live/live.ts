@@ -27,7 +27,7 @@ function parseSpan(params: URLSearchParams): SpanView | null {
 declare global {
   interface Window {
     /** Called by the host with `window.eval`; this page has no IPC and never talks back. */
-    __parallaxSetActive?: (active: boolean, rev?: number) => void;
+    __parallaxSetActive?: (active: boolean, rev: number) => void;
   }
 }
 
@@ -46,12 +46,11 @@ const onActivity = (fn: () => void): (() => void) => {
   };
 };
 
-/** Idempotent; a revision lower than the highest seen is a stale, reordered call. */
-window.__parallaxSetActive = (active: boolean, rev?: number): void => {
-  if (rev !== undefined) {
-    if (rev < hostRev) return;
-    hostRev = rev;
-  }
+/** Every call carries a finite revision, and only a strictly newer one is applied: a reordered,
+ * repeated or unnumbered call is stale (the host numbers its messages from 1). */
+window.__parallaxSetActive = (active: boolean, rev: number): void => {
+  if (typeof rev !== "number" || !Number.isFinite(rev) || rev <= hostRev) return;
+  hostRev = rev;
   if (hostActive === active) return;
   hostActive = active;
   activityListeners.forEach((fn) => fn());
@@ -90,12 +89,19 @@ function spanClockPos(epochMs: number, duration: number): number {
 }
 
 function clockSync(video: HTMLVideoElement, epochMs: number, settledAt: () => number): () => void {
+  const normalSpeed = () => {
+    if (video.playbackRate !== 1) video.playbackRate = 1;
+  };
   const correct = () => {
     const d = video.duration;
     if (!isActive() || !Number.isFinite(d) || d <= 0 || video.paused || video.seeking || video.readyState < 3) return;
     // Right after startup/a seek the clock is still catching up, and a nudge near the wrap
-    // point reads as loop-boundary judder: let playback settle first.
-    if (performance.now() < settledAt() || video.currentTime < SETTLE_SEC || d - video.currentTime < SETTLE_SEC) return;
+    // point reads as loop-boundary judder: let playback settle first, at normal speed (a
+    // nudge left over from before would otherwise keep running through the backoff).
+    if (performance.now() < settledAt() || video.currentTime < SETTLE_SEC || d - video.currentTime < SETTLE_SEC) {
+      normalSpeed();
+      return;
+    }
     const target = spanClockPos(epochMs, d);
     let drift = video.currentTime - target;
     if (drift > d / 2) drift -= d; // across the loop point
@@ -109,11 +115,27 @@ function clockSync(video: HTMLVideoElement, epochMs: number, settledAt: () => nu
       video.playbackRate = 1;
     }
   };
-  const timer = window.setInterval(correct, 250);
+  // The timer only runs while the display is shown: a paused display has zero timer wakeups.
+  let timer: number | undefined;
+  const sync = () => {
+    if (isActive()) {
+      if (timer === undefined) timer = window.setInterval(correct, 250);
+    } else {
+      window.clearInterval(timer);
+      timer = undefined;
+      normalSpeed();
+    }
+  };
+  const offActivity = onActivity(sync);
   video.addEventListener("playing", correct);
+  video.addEventListener("seeking", normalSpeed);
+  sync();
   return () => {
+    offActivity();
     window.clearInterval(timer);
+    timer = undefined;
     video.removeEventListener("playing", correct);
+    video.removeEventListener("seeking", normalSpeed);
   };
 }
 
@@ -140,13 +162,20 @@ function mountVideo(src: string, fit: FitMode, span: SpanView | null, sliced: bo
   // Brief buffering or a dropped connection must never freeze the wallpaper:
   // reload from the same position, backing off up to 30 s between attempts.
   let failures = 0;
-  let timer: number | undefined;
+  // Two timers, so a pending stall check can never swallow an error's retry (an error
+  // supersedes it): `stallTimer` re-checks progress, `retryTimer` waits out a backoff.
+  let stallTimer: number | undefined;
+  let retryTimer: number | undefined;
+  // Recovery came due while the display was paused: re-check when it is shown again.
+  let deferred = false;
   let resumeAt: number | undefined;
-  const reload = () => {
-    if (!video.error && video.readyState >= 3) return; // recovered by itself
+  /** Returns whether a reload was started (it isn't when playback recovered by itself). */
+  const reload = (): boolean => {
+    if (!video.error && video.readyState >= 3) return false;
     resumeAt = video.currentTime;
     failures++;
     video.load();
+    return true;
   };
   // One listener for every reload, so repeated failures never stack callbacks.
   const onMetadata = () => {
@@ -157,22 +186,40 @@ function mountVideo(src: string, fit: FitMode, span: SpanView | null, sliced: bo
     settle();
     if (isActive()) void video.play().catch(() => {});
   };
-  /** `stalledAt`: a stall only reloads if playback still hasn't moved, which a healthy
-   * shallow buffer on a large clip usually has. An error always reloads (on resume, if paused). */
-  const recover = (delay: number, stalledAt?: number) => {
-    if (timer !== undefined) return;
-    timer = window.setTimeout(() => {
-      timer = undefined;
-      if (!isActive()) return; // syncPlayback reloads on resume if the video is in error
-      if (stalledAt !== undefined && (video.paused || Math.abs(video.currentTime - stalledAt) >= 0.05)) return;
-      reload();
-    }, delay);
+  const clearTimers = () => {
+    window.clearTimeout(stallTimer);
+    window.clearTimeout(retryTimer);
+    stallTimer = retryTimer = undefined;
   };
   const onError = () => {
     console.error(`[parallax-live] video error, retrying: ${src}`);
-    recover(Math.min(1000 * 2 ** failures, 30_000));
+    window.clearTimeout(stallTimer);
+    stallTimer = undefined;
+    if (retryTimer !== undefined) return;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = undefined;
+      if (!isActive()) {
+        deferred = true; // syncPlayback reloads on resume
+        return;
+      }
+      reload();
+    }, Math.min(1000 * 2 ** failures, 30_000));
   };
-  const onStalled = () => recover(3000, video.currentTime);
+  /** A stall only reloads if playback still hasn't moved, which a healthy shallow buffer on a
+   * large clip usually has. */
+  const onStalled = () => {
+    if (stallTimer !== undefined || retryTimer !== undefined) return;
+    const stalledAt = video.currentTime;
+    stallTimer = window.setTimeout(() => {
+      stallTimer = undefined;
+      if (!isActive()) {
+        deferred = true; // paused mid-stall: it must not stay frozen after the display is uncovered
+        return;
+      }
+      if (video.paused || Math.abs(video.currentTime - stalledAt) >= 0.05) return;
+      reload();
+    }, 3000);
+  };
   const onPlaying = () => {
     failures = 0;
   };
@@ -182,15 +229,14 @@ function mountVideo(src: string, fit: FitMode, span: SpanView | null, sliced: bo
     if (!isActive()) {
       // Pause but keep the frame painted (never blank or drop `src`): revealing is instant.
       video.pause();
-      window.clearTimeout(timer);
-      timer = undefined;
+      if (stallTimer !== undefined || retryTimer !== undefined) deferred = true;
+      clearTimers();
       return;
     }
     settle();
-    if (video.error) {
-      reload();
-      return;
-    }
+    const recoverNow = video.error !== null || deferred;
+    deferred = false;
+    if (recoverNow && reload()) return; // onMetadata resumes playback
     // After a pause a span member is far off the shared clock: jump there once.
     if (span && video.paused && Number.isFinite(video.duration) && video.duration > 0) video.currentTime = spanClockPos(span.epochMs, video.duration);
     void video.play().catch((err) => {
@@ -217,7 +263,7 @@ function mountVideo(src: string, fit: FitMode, span: SpanView | null, sliced: bo
     video.removeEventListener("loadedmetadata", onMetadata);
     video.removeEventListener("stalled", onStalled);
     video.removeEventListener("playing", onPlaying);
-    window.clearTimeout(timer);
+    clearTimers();
     video.pause();
     video.removeAttribute("src");
     video.load();

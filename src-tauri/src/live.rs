@@ -13,13 +13,27 @@ use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, Webv
 
 /// One published live window: its label (fresh per window, because `destroy()` is
 /// asynchronous and a reused label could race the old window), session generation, the
-/// display rectangle it covers, and the proxy route (`px-…`) it streams, if any.
+/// display rectangle it covers, the proxy route (`px-…`) it streams, if any, and (for a span
+/// member) the shared clock epoch of its session. Two equal entries are the same window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
+pub struct Entry {
     label: String,
     generation: u64,
     rect: Rect,
     route: Option<String>,
+    epoch_ms: Option<u64>,
+}
+
+impl Entry {
+    /// The proxy route this window streams; `None` when it plays the original.
+    pub fn route(&self) -> Option<&str> {
+        self.route.as_deref()
+    }
+
+    /// A span session's clock epoch; `None` for a single display.
+    pub fn epoch_ms(&self) -> Option<u64> {
+        self.epoch_ms
+    }
 }
 
 /// monitor id -> live window. Span members share one session generation.
@@ -27,10 +41,28 @@ struct Entry {
 pub struct LiveWindows {
     pub operations: tokio::sync::Mutex<()>,
     labels: Mutex<HashMap<String, Entry>>,
+    /// Staged windows' proxy routes (label -> route) from before the window is built until it
+    /// is published or discarded, so nothing evicts a route a settling window will stream.
+    pending: Mutex<HashMap<String, String>>,
     seq: AtomicU64,
     generation: AtomicU64,
     /// Host-to-page pause/resume messages are numbered so a late one can't undo a newer one.
     rev: AtomicU64,
+}
+
+/// Whether every one of `current` (one per member, in order) already streams the matching
+/// route of `routes`: replacing them with the same proxy would only rebuild what is showing.
+pub fn serves(current: &[Option<Entry>], routes: &[String]) -> bool {
+    !routes.is_empty() && current.len() == routes.len() && current.iter().zip(routes).all(|(e, r)| e.as_ref().is_some_and(|e| e.route() == Some(r.as_str())))
+}
+
+/// The clock epoch every published member of a span session shares; `None` unless all
+/// members are present, belong to one session, and agree.
+pub fn shared_epoch(current: &[Option<Entry>]) -> Option<u64> {
+    let mut epochs = current.iter().map(|e| e.as_ref().and_then(Entry::epoch_ms));
+    let first = epochs.next().flatten()?;
+    let generations_agree = current.iter().flatten().all(|e| Some(e.generation) == current[0].as_ref().map(|f| f.generation));
+    (generations_agree && epochs.all(|e| e == Some(first))).then_some(first)
 }
 
 /// What the occlusion watcher needs to know about one published window.
@@ -46,9 +78,29 @@ impl LiveWindows {
         labels.iter().map(|(id, e)| LiveRef { monitor_id: id.clone(), label: e.label.clone(), rect: e.rect }).collect()
     }
 
-    /// Proxy routes the published windows stream.
+    /// Proxy routes in use: those the published windows stream plus those staged windows
+    /// are about to stream. An unrelated close or publish during a replacement's settle
+    /// period therefore never evicts the route (or lets pruning delete its file).
     pub fn routes(&self) -> HashSet<String> {
-        self.labels.lock().unwrap_or_else(|p| p.into_inner()).values().filter_map(|e| e.route.clone()).collect()
+        let mut routes: HashSet<String> = self.labels.lock().unwrap_or_else(|p| p.into_inner()).values().filter_map(|e| e.route.clone()).collect();
+        routes.extend(self.pending.lock().unwrap_or_else(|p| p.into_inner()).values().cloned());
+        routes
+    }
+
+    /// The published windows of `monitor_ids`, in that order (`None` where there is none).
+    pub fn current(&self, monitor_ids: &[String]) -> Vec<Option<Entry>> {
+        let labels = self.labels.lock().unwrap_or_else(|p| p.into_inner());
+        monitor_ids.iter().map(|id| labels.get(id).cloned()).collect()
+    }
+
+    fn pin(&self, label: &str, route: Option<&str>) {
+        if let Some(route) = route {
+            self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(label.to_owned(), route.to_owned());
+        }
+    }
+
+    fn unpin(&self, label: &str) {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
     }
 
     /// Tells a live page to pause or resume. `window.eval` only queues the script for the
@@ -126,6 +178,8 @@ fn evict_unused_routes(app: &AppHandle) {
 pub fn on_destroyed(app: &AppHandle, label: &str) {
     if let Some(registry) = app.try_state::<LiveWindows>() {
         registry.labels.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, current| current.label != label);
+        // Safety net: a staged window destroyed from outside never keeps its route pinned.
+        registry.unpin(label);
     }
 }
 
@@ -149,13 +203,17 @@ pub struct Staged {
     query: String,
     route: Option<String>,
     generation: u64,
+    epoch_ms: Option<u64>,
 }
 
-/// Destroys windows that were staged but will not be published.
+/// Destroys windows that were staged but will not be published, and releases their routes.
 pub fn discard(staged: Vec<Staged>) {
+    let Some(app) = staged.first().map(|s| s.window.app_handle().clone()) else { return };
     for s in staged {
+        app.state::<LiveWindows>().unpin(s.window.label());
         let _ = s.window.destroy();
     }
+    evict_unused_routes(&app);
 }
 
 /// The caller holds the operations lock through the assignment update and passes a
@@ -170,8 +228,8 @@ pub async fn open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, route: 
 pub async fn stage_open(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, route: Option<&str>) -> Result<Staged, String> {
     let query = checked_query(app, item, fit, route)?;
     let generation = app.state::<LiveWindows>().generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let window = stage(app, mon, &query).await?;
-    Ok(Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation })
+    let window = stage(app, mon, &query, route).await?;
+    Ok(Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation, epoch_ms: None })
 }
 
 /// One cropped window per member, published as a batch: if any member fails, every staged
@@ -192,7 +250,7 @@ pub async fn stage_span(app: &AppHandle, members: &[(Monitor, SpanPlace)], item:
         let result = match checked_query(app, item, fit, route) {
             Ok(base) => {
                 let query = format!("{base}{}", span_query(*place, mon, epoch_ms, generation, route.is_some()));
-                stage(app, mon, &query).await.map(|window| Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation })
+                stage(app, mon, &query, route).await.map(|window| Staged { monitor_id: mon.id.clone(), window, rect: rect_of(mon), query, route: route.map(str::to_owned), generation, epoch_ms: Some(epoch_ms) })
             }
             Err(error) => Err(error),
         };
@@ -208,10 +266,21 @@ pub async fn stage_span(app: &AppHandle, members: &[(Monitor, SpanPlace)], item:
 }
 
 /// Builds a hidden window for `query` and pins it behind the icons on `mon`. Not yet
-/// published: the caller publishes or destroys it.
-async fn stage(app: &AppHandle, mon: &Monitor, query: &str) -> Result<WebviewWindow, String> {
-    let label = format!("live-{}", app.state::<LiveWindows>().seq.fetch_add(1, Ordering::Relaxed));
-    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("live.html?{query}").into()))
+/// published: the caller publishes or destroys it. `route` (the proxy it streams) stays
+/// reserved from before the window exists until it is published or discarded.
+async fn stage(app: &AppHandle, mon: &Monitor, query: &str, route: Option<&str>) -> Result<WebviewWindow, String> {
+    let registry = app.state::<LiveWindows>();
+    let label = format!("live-{}", registry.seq.fetch_add(1, Ordering::Relaxed));
+    registry.pin(&label, route);
+    let staged = build_and_pin(app, mon, query, &label).await;
+    if staged.is_err() {
+        registry.unpin(&label);
+    }
+    staged
+}
+
+async fn build_and_pin(app: &AppHandle, mon: &Monitor, query: &str, label: &str) -> Result<WebviewWindow, String> {
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("live.html?{query}").into()))
         .title("Parallax live wallpaper")
         .decorations(false)
         .resizable(false)
@@ -270,9 +339,12 @@ pub fn publish_all(app: &AppHandle, staged: Vec<Staged>) {
 }
 
 fn publish(app: &AppHandle, staged: Staged, #[cfg_attr(not(windows), allow(unused_variables))] attempt: u32) {
-    let Staged { monitor_id, window, rect, query, route, generation } = staged;
-    let entry = Entry { label: window.label().to_owned(), generation, rect, route };
-    let old = app.state::<LiveWindows>().labels.lock().unwrap_or_else(|p| p.into_inner()).insert(monitor_id.clone(), entry.clone());
+    let Staged { monitor_id, window, rect, query, route, generation, epoch_ms } = staged;
+    let entry = Entry { label: window.label().to_owned(), generation, rect, route, epoch_ms };
+    let registry = app.state::<LiveWindows>();
+    let old = registry.labels.lock().unwrap_or_else(|p| p.into_inner()).insert(monitor_id.clone(), entry.clone());
+    // Published first, unpinned second: the route is never unreserved in between.
+    registry.unpin(window.label());
     if let Some(old) = old.filter(|old| old.label != window.label()).and_then(|old| app.get_webview_window(&old.label)) {
         let _ = old.destroy();
     }
@@ -335,12 +407,12 @@ async fn recover(app: AppHandle, monitor_id: String, crashed: Entry, query: Stri
             return;
         }
         let staged = match crate::find_monitor(&app, &monitor_id) {
-            Ok(mon) => stage(&app, &mon, &query).await,
+            Ok(mon) => stage(&app, &mon, &query, crashed.route.as_deref()).await,
             Err(error) => Err(error),
         };
         match staged {
             Ok(window) => {
-                let again = Staged { monitor_id, window, rect: crashed.rect, query, route: crashed.route.clone(), generation: crashed.generation };
+                let again = Staged { monitor_id, window, rect: crashed.rect, query, route: crashed.route.clone(), generation: crashed.generation, epoch_ms: crashed.epoch_ms };
                 return publish(&app, again, retry + 1);
             }
             Err(error) => crate::logging::log(&format!("{} recovery attempt {} failed: {error}", crashed.label, retry + 1)),
@@ -446,6 +518,88 @@ mod tests {
 
     fn window(rect: Rect) -> WindowSample {
         WindowSample { rect, visible: true, minimized: false, cloaked: false, class_name: "Notepad".into(), ex_transparent: false, ex_toolwindow: false, opaque_layered: true }
+    }
+
+    fn entry(label: &str, route: Option<&str>) -> Entry {
+        Entry { label: label.into(), generation: 1, rect: Rect { x: 0, y: 0, width: 1, height: 1 }, route: route.map(str::to_owned), epoch_ms: None }
+    }
+
+    #[test]
+    fn staged_routes_stay_pinned_from_staging_until_publish_or_discard() {
+        let registry = LiveWindows::default();
+        registry.labels.lock().unwrap().insert("A".into(), entry("live-0", Some("px-old")));
+        assert_eq!(registry.routes(), HashSet::from(["px-old".to_string()]));
+
+        // Staging a proxy window reserves its route; originals reserve nothing.
+        registry.pin("live-1", Some("px-new"));
+        registry.pin("live-2", None);
+        assert_eq!(registry.routes(), HashSet::from(["px-old".to_string(), "px-new".to_string()]));
+
+        // An unrelated window being published or closed meanwhile changes only the published
+        // half: the settling window's route is still in the set the eviction keeps.
+        registry.labels.lock().unwrap().insert("B".into(), entry("live-3", None));
+        registry.labels.lock().unwrap().remove("A");
+        assert_eq!(registry.routes(), HashSet::from(["px-new".to_string()]));
+
+        // Publishing moves the route from pending to published without a gap...
+        registry.labels.lock().unwrap().insert("A".into(), entry("live-1", Some("px-new")));
+        registry.unpin("live-1");
+        assert_eq!(registry.routes(), HashSet::from(["px-new".to_string()]));
+        // ...and discarding (or destroying) a staged window releases it.
+        registry.pin("live-4", Some("px-gone"));
+        registry.unpin("live-4");
+        assert_eq!(registry.routes(), HashSet::from(["px-new".to_string()]));
+    }
+
+    #[test]
+    fn current_reports_published_windows_in_the_requested_order() {
+        let registry = LiveWindows::default();
+        let mut with_epoch = entry("live-0", Some("px-a-0"));
+        with_epoch.epoch_ms = Some(1_700_000_000_000);
+        registry.labels.lock().unwrap().insert("A".into(), with_epoch.clone());
+        let got = registry.current(&["B".to_string(), "A".to_string()]);
+        assert_eq!(got, [None, Some(with_epoch.clone())]);
+        assert_eq!((with_epoch.route(), with_epoch.epoch_ms()), (Some("px-a-0"), Some(1_700_000_000_000)));
+    }
+
+    #[test]
+    fn serves_only_when_every_member_already_streams_its_route() {
+        let routes = vec!["px-a-0".to_string(), "px-a-1".to_string()];
+        let (m0, m1) = (Some(entry("live-0", Some("px-a-0"))), Some(entry("live-1", Some("px-a-1"))));
+        assert!(serves(&[m0.clone(), m1.clone()], &routes));
+        assert!(!serves(&[m0.clone(), Some(entry("live-1", None))], &routes), "an original window still needs replacing");
+        assert!(!serves(&[m0.clone(), None], &routes));
+        assert!(!serves(&[m1.clone(), m0.clone()], &routes), "routes are per member, in order");
+        assert!(!serves(&[m0], &routes) && !serves(&[], &[]));
+    }
+
+    #[test]
+    fn a_span_swap_reuses_the_sessions_epoch_only_when_it_is_unambiguous() {
+        let member = |label: &str, generation: u64, epoch: Option<u64>| Some(Entry { generation, epoch_ms: epoch, ..entry(label, None) });
+        assert_eq!(shared_epoch(&[member("live-0", 4, Some(99)), member("live-1", 4, Some(99))]), Some(99));
+        assert_eq!(shared_epoch(&[member("live-0", 4, Some(99)), member("live-1", 4, Some(100))]), None, "disagreeing epochs");
+        assert_eq!(shared_epoch(&[member("live-0", 4, Some(99)), member("live-1", 5, Some(99))]), None, "two sessions");
+        assert_eq!(shared_epoch(&[member("live-0", 4, Some(99)), None]), None, "a member is missing");
+        assert_eq!(shared_epoch(&[member("live-0", 4, None)]), None, "a single display has no span clock");
+        assert_eq!(shared_epoch(&[]), None);
+    }
+
+    #[test]
+    fn a_failed_geometry_sample_resumes_a_paused_display_unless_the_session_is_locked() {
+        let a = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let geometry = vec![MonitorGeometry { monitor: a, work: a }];
+        let live = [live_ref("A", "live-0", a)];
+        let mut d = Dispatcher::default();
+        let covered = Snapshot::from_parts(Some(geometry), Some(vec![window(a)]), false);
+        d.step(&live, &covered);
+        d.step(&live, &covered);
+        assert!(d.step(&live, &covered).is_empty(), "paused and steady");
+        // The sampler fails transiently: the display must not stay paused.
+        assert_eq!(d.step(&live, &Snapshot::from_parts(None, None, false)), [("live-0".to_string(), true)]);
+        // A positive lock still pauses (after the usual hysteresis) even without geometry.
+        let locked = Snapshot::from_parts(None, None, true);
+        assert!(d.step(&live, &locked).is_empty());
+        assert_eq!(d.step(&live, &locked), [("live-0".to_string(), false)]);
     }
 
     #[test]
