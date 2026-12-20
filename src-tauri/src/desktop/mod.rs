@@ -11,10 +11,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub fn overlap(&self, o: &Rect) -> i64 {
-        let w = (self.x + self.width as i32).min(o.x + o.width as i32) - self.x.max(o.x);
-        let h = (self.y + self.height as i32).min(o.y + o.height as i32) - self.y.max(o.y);
-        if w <= 0 || h <= 0 { 0 } else { w as i64 * h as i64 }
+    /// Overlapping area. Endpoints are widened to `i64` and area computed in `u64` so
+    /// neither `x + width` nor `w * h` can overflow even for full `u32::MAX` spans.
+    pub fn overlap(&self, o: &Rect) -> u64 {
+        let w = (i64::from(self.x) + i64::from(self.width)).min(i64::from(o.x) + i64::from(o.width)) - i64::from(self.x).max(i64::from(o.x));
+        let h = (i64::from(self.y) + i64::from(self.height)).min(i64::from(o.y) + i64::from(o.height)) - i64::from(self.y).max(i64::from(o.y));
+        if w <= 0 || h <= 0 { 0 } else { (w as u64) * (h as u64) }
     }
 }
 
@@ -24,6 +26,8 @@ pub fn best_match(target: &Rect, candidates: &[Rect]) -> Option<usize> {
         candidates.iter().enumerate().map(|(i, c)| (i, target.overlap(c))).filter(|(_, o)| *o > 0).max_by_key(|(_, o)| *o).map(|(i, _)| i)
     })
 }
+
+pub mod occlusion;
 
 #[cfg(windows)]
 mod windows;
@@ -75,5 +79,19 @@ mod tests {
         let shifted = Rect { x: -1070, y: -300, width: 1080, height: 1920 };
         assert_eq!(best_match(&shifted, &[a, b]), Some(1));
         assert_eq!(best_match(&Rect { x: 9000, y: 0, width: 10, height: 10 }, &[a, b]), None);
+    }
+
+    #[test]
+    fn overlap_does_not_overflow_at_the_edges_of_i32() {
+        let far = Rect { x: i32::MAX - 10, y: i32::MIN, width: u32::MAX, height: u32::MAX };
+        let near = Rect { x: i32::MAX - 20, y: -5, width: 100, height: 100 };
+        // x: [MAX-10, MAX+80) is 90 wide; y: [-5, 95) is 100 tall. `x + width` would overflow i32.
+        assert_eq!(far.overlap(&near), 90 * 100);
+        let neg = Rect { x: i32::MIN, y: i32::MIN, width: 10, height: 10 };
+        assert_eq!(neg.overlap(&Rect { x: i32::MIN + 5, y: i32::MIN + 5, width: 10, height: 10 }), 25);
+        assert_eq!(neg.overlap(&Rect { x: 0, y: 0, width: 10, height: 10 }), 0);
+        // Full-range two-axis overlap: u32::MAX^2 exceeds i64::MAX, so u64 is required.
+        let full = Rect { x: i32::MIN, y: i32::MIN, width: u32::MAX, height: u32::MAX };
+        assert_eq!(full.overlap(&full), u64::from(u32::MAX) * u64::from(u32::MAX));
     }
 }

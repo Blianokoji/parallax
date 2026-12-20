@@ -214,7 +214,11 @@ pub fn record_recent(recent: &mut Vec<RecentEntry>, mut entry: RecentEntry, cap:
     recent.truncate(cap);
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default)]
@@ -233,6 +237,24 @@ pub struct Config {
     /// Never decreases: a removed item's id (and so its cacheable media URL) is not reused.
     #[serde(default)]
     pub next_local_id: u64,
+    /// Re-encode live videos once per display into light proxies (see `proxy.rs`).
+    #[serde(default = "default_true")]
+    pub optimize_live_videos: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            autostart_initialized: false,
+            pixabay_api_key: None,
+            assignments: BTreeMap::new(),
+            span_assignments: BTreeMap::new(),
+            local: Vec::new(),
+            recent: Vec::new(),
+            next_local_id: 0,
+            optimize_live_videos: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -245,6 +267,7 @@ impl std::fmt::Debug for Config {
             .field("local", &self.local)
             .field("recent", &self.recent)
             .field("next_local_id", &self.next_local_id)
+            .field("optimize_live_videos", &self.optimize_live_videos)
             .finish()
     }
 }
@@ -643,5 +666,16 @@ mod tests {
         // Old configs without the counter derive it from what they hold.
         let legacy: Config = serde_json::from_str(r#"{"local":[]}"#).unwrap();
         assert_eq!(legacy.next_local_id, 0);
+    }
+
+    #[test]
+    fn video_optimization_defaults_on_for_existing_configs() {
+        assert!(Config::default().optimize_live_videos);
+        let old: Config = serde_json::from_str(r#"{"assignments":{},"local":[]}"#).unwrap();
+        assert!(old.optimize_live_videos, "a config written before the setting existed keeps the default");
+        let off: Config = serde_json::from_str(r#"{"optimizeLiveVideos":false}"#).unwrap();
+        assert!(!off.optimize_live_videos);
+        let round: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!round.optimize_live_videos);
     }
 }

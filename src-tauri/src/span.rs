@@ -10,16 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `#0e1013`, the drafting-sheet ground: bands a Fit (contain) span leaves empty.
 pub const MATTE: [u8; 3] = [0x0e, 0x10, 0x13];
 
-/// Where the image lands in union space: top-left `(ox, oy)` and per-axis scale.
+/// Where the image lands in union space: top-left `(ox, oy)` and per-axis scale. Shared with
+/// the video proxies (`proxy.rs`) so a span or display fits video exactly as it fits images.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Placement {
-    ox: f64,
-    oy: f64,
-    sx: f64,
-    sy: f64,
+pub(crate) struct Placement {
+    pub ox: f64,
+    pub oy: f64,
+    pub sx: f64,
+    pub sy: f64,
 }
 
-fn placement((iw, ih): (u32, u32), (uw, uh): (u32, u32), fit: Fit) -> Placement {
+pub(crate) fn placement((iw, ih): (u32, u32), (uw, uh): (u32, u32), fit: Fit) -> Placement {
     let (iw, ih, uw, uh) = (f64::from(iw), f64::from(ih), f64::from(uw), f64::from(uh));
     let s = match fit {
         Fit::Fill => return Placement { ox: 0.0, oy: 0.0, sx: uw / iw, sy: uh / ih },

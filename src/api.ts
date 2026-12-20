@@ -95,6 +95,16 @@ export interface Page {
   broad: boolean;
 }
 
+/** How optimizing a live video for its display is going (src-tauri/src/proxy.rs). */
+export type ProxyState = "queued" | "optimizing" | "ready" | "failed" | "unavailable";
+
+/** `proxy-status` event: `targetId` is a monitor id or a span id. */
+export interface ProxyStatus {
+  targetId: string;
+  itemId: string;
+  state: ProxyState;
+}
+
 export const inTauri = "__TAURI_INTERNALS__" in window;
 
 const real = {
@@ -113,6 +123,8 @@ const real = {
   clearRecent: () => invoke<void>("clear_recent"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  getOptimizeLiveVideos: () => invoke<boolean>("get_optimize_live_videos"),
+  setOptimizeLiveVideos: (enabled: boolean) => invoke<void>("set_optimize_live_videos", { enabled }),
   desktopReady: () => invoke<boolean>("desktop_status"),
   apply: (monitorId: string, item: Item, fit: Fit) => invoke<void>("apply", { monitorId, item, fit }),
   clear: (monitorId: string) => invoke<void>("clear", { monitorId }),

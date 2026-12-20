@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at, Instant};
 
-const CHUNK: usize = 128 * 1024;
+const CHUNK: usize = 512 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 /// One deadline covers the whole request head, keep-alive idle time included.
@@ -30,6 +30,9 @@ struct Inner {
     port: u16,
     files: RwLock<HashMap<String, PathBuf>>,
     cached: RwLock<HashMap<String, PathBuf>>,
+    /// Display-matched video proxies, `px-<key>[-<member>]`. Routes are immutable per id (the
+    /// key hashes the source and target), so a swap never changes a response already streaming.
+    proxies: RwLock<HashMap<String, PathBuf>>,
 }
 
 /// Cheap-to-clone handle: the registry plus the running server's address.
@@ -44,7 +47,7 @@ impl Media {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
         let token = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let media = Media(Arc::new(Inner { token, port: listener.local_addr()?.port(), files: RwLock::default(), cached: RwLock::default() }));
+        let media = Media(Arc::new(Inner { token, port: listener.local_addr()?.port(), files: RwLock::default(), cached: RwLock::default(), proxies: RwLock::default() }));
         let server = media.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(listener) = TcpListener::from_std(listener) else { return };
@@ -94,9 +97,22 @@ impl Media {
         }
     }
 
+    /// Registers a backend-generated proxy video (`$APPCACHE/proxies`) under `px-…`.
+    pub fn register_proxy(&self, id: &str, path: PathBuf) {
+        if is_safe_id(id) && id.starts_with("px-") {
+            self.0.proxies.write().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), path);
+        }
+    }
+
+    /// Drops every proxy route not in `keep`.
+    pub fn sync_proxies(&self, keep: &std::collections::HashSet<String>) {
+        self.0.proxies.write().unwrap_or_else(|p| p.into_inner()).retain(|id, _| keep.contains(id));
+    }
+
     pub(crate) fn lookup(&self, id: &str) -> Option<PathBuf> {
         self.0.files.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned()
             .or_else(|| self.0.cached.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned())
+            .or_else(|| self.0.proxies.read().unwrap_or_else(|p| p.into_inner()).get(id).cloned())
     }
 
     /// Serves keep-alive requests until the peer closes, errs, or asks for `Connection: close`.
@@ -151,7 +167,9 @@ impl Media {
         let Ok(mut file) = tokio::fs::File::open(&file_path).await else { return respond(stream, 404, &[], keep).await };
         let total = file.metadata().await?.len();
 
-        let mut headers = vec![("Accept-Ranges", "bytes".to_string()), ("Content-Type", content_type(&file_path).into()), ("Cache-Control", "private, max-age=3600".into()), ("X-Content-Type-Options", "nosniff".into())];
+        let mime = content_type(&file_path);
+        let cache = if mime.starts_with("video/") { "no-store" } else { "private, max-age=3600" };
+        let mut headers = vec![("Accept-Ranges", "bytes".to_string()), ("Content-Type", mime.into()), ("Cache-Control", cache.into()), ("X-Content-Type-Options", "nosniff".into())];
         let (status, start, len) = match parse_range(range.as_deref(), total) {
             RangeSpec::Full => (200, 0, total),
             RangeSpec::Part(s, e) => {
@@ -381,7 +399,9 @@ mod tests {
 
         let (st, h, body) = fetch(&media, "GET", &url("local-0"), None);
         assert_eq!(st, "HTTP/1.1 200 OK");
-        assert!(h.contains("accept-ranges: bytes") && h.contains("content-type: video/mp4") && h.contains("cache-control: private, max-age=3600"));
+        // Large local videos must never be copied into WebView2's HTTP cache.
+        assert!(h.contains("accept-ranges: bytes") && h.contains("content-type: video/mp4") && h.contains("cache-control: no-store"));
+        assert!(!h.contains("max-age"));
         assert_eq!(body, data);
 
         let (st, h, body) = fetch(&media, "GET", &url("local-0"), Some("bytes=1000-200999"));
@@ -426,6 +446,50 @@ mod tests {
         assert!(media.lookup("thumb-local-1").is_none());
         media.sync(&[]);
         assert!(media.lookup("local-1").is_none());
+    }
+
+    #[test]
+    fn images_stay_cacheable_and_every_video_type_is_no_store() {
+        let dir = std::env::temp_dir().join(format!("parallax-media-cc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = Media::start().unwrap();
+        let route = media.base().strip_prefix("http://127.0.0.1:").unwrap().split_once('/').unwrap().1.to_string();
+        for (i, name) in ["a.jpg", "a.png", "a.mp4", "a.m4v", "a.webm", "a.mov"].into_iter().enumerate() {
+            let file = dir.join(name);
+            std::fs::write(&file, b"0123456789").unwrap();
+            let id = format!("local-{i}");
+            media.register_cached(&id, file);
+            let (st, h, _) = fetch(&media, "GET", &format!("/{route}/{id}"), None);
+            assert_eq!(st, "HTTP/1.1 200 OK", "{name}");
+            if name.ends_with("jpg") || name.ends_with("png") {
+                assert!(h.contains("cache-control: private, max-age=3600"), "{name}");
+            } else {
+                assert!(h.contains("cache-control: no-store") && !h.contains("max-age"), "{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_routes_are_separate_validated_and_evictable() {
+        let media = Media::start().unwrap();
+        media.register_proxy("px-0123456789abcdef", PathBuf::from("a.mp4"));
+        media.register_proxy("px-0123456789abcdef-1", PathBuf::from("b.mp4"));
+        // Only `px-` ids with safe characters are accepted; originals can't be shadowed.
+        media.register_proxy("local-1", PathBuf::from("evil.mp4"));
+        media.register_proxy("px-../x", PathBuf::from("evil.mp4"));
+        assert_eq!(media.lookup("px-0123456789abcdef"), Some(PathBuf::from("a.mp4")));
+        assert_eq!(media.lookup("px-0123456789abcdef-1"), Some(PathBuf::from("b.mp4")));
+        assert!(media.lookup("local-1").is_none() && media.lookup("px-../x").is_none());
+        // Library syncs never touch proxies; proxy syncs never touch the library.
+        media.sync(&[local("local-1", "v.mp4", "v.mp4", "local")]);
+        assert_eq!(media.lookup("px-0123456789abcdef"), Some(PathBuf::from("a.mp4")));
+        media.sync_proxies(&std::collections::HashSet::from(["px-0123456789abcdef-1".to_string()]));
+        assert!(media.lookup("px-0123456789abcdef").is_none());
+        assert_eq!(media.lookup("px-0123456789abcdef-1"), Some(PathBuf::from("b.mp4")));
+        assert_eq!(media.lookup("local-1"), Some(PathBuf::from("v.mp4")));
+        media.sync_proxies(&Default::default());
+        assert!(media.lookup("px-0123456789abcdef-1").is_none());
     }
 
     #[test]
