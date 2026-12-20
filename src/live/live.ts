@@ -36,7 +36,7 @@ function layoutSpan(video: HTMLVideoElement, span: SpanView): () => void {
   video.style.position = "absolute";
   const place = () => {
     // CSS pixels per physical pixel (1 / devicePixelRatio, measured so rounding can't drift).
-    const k = window.innerWidth / span.monW;
+    const k = window.innerWidth > 0 ? window.innerWidth / span.monW : 1 / (window.devicePixelRatio || 1);
     Object.assign(video.style, { left: `${-span.x * k}px`, top: `${-span.y * k}px`, width: `${span.width * k}px`, height: `${span.height * k}px` });
   };
   place();
@@ -50,11 +50,15 @@ function layoutSpan(video: HTMLVideoElement, span: SpanView): () => void {
 }
 
 /** Keeps every member on the shared wall clock: position = (now - epoch) mod duration. */
+function spanClockPos(epochMs: number, duration: number): number {
+  return ((((Date.now() - epochMs) / 1000) % duration) + duration) % duration;
+}
+
 function clockSync(video: HTMLVideoElement, epochMs: number): () => void {
   const correct = () => {
     const d = video.duration;
     if (!Number.isFinite(d) || d <= 0 || video.paused || video.seeking || video.readyState < 2) return;
-    const target = ((Date.now() - epochMs) / 1000) % d;
+    const target = spanClockPos(epochMs, d);
     let drift = video.currentTime - target;
     if (drift > d / 2) drift -= d; // across the loop point
     if (drift < -d / 2) drift += d;
@@ -106,7 +110,7 @@ function mountVideo(src: string, fit: FitMode, span: SpanView | null): () => voi
   };
   // One listener for every reload, so repeated failures never stack callbacks.
   const onMetadata = () => {
-    if (span && Number.isFinite(video.duration) && video.duration > 0) resumeAt = ((Date.now() - span.epochMs) / 1000) % video.duration;
+    if (span && Number.isFinite(video.duration) && video.duration > 0) resumeAt = spanClockPos(span.epochMs, video.duration);
     if (resumeAt === undefined) return;
     video.currentTime = resumeAt;
     resumeAt = undefined;

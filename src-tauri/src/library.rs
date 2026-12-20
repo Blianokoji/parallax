@@ -206,12 +206,12 @@ impl Source {
                         (true, true) => "panorama",
                         (true, false) => r#"incategory:"Featured_pictures_on_Wikimedia_Commons""#,
                     };
-                    // `>=`: a strict `>1080` dropped exactly-1080-tall 3840x1080 and 2560x1080 files.
+                    // CirrusSearch only supports strict `>` (not `>=`), so subtract 1 to include exact 1080p/2560px files.
                     let size = match (wide, broad) {
-                        (true, false) => "filew:>=2560 fileh:>=1080",
-                        (true, true) => "filew:>=1920 fileh:>=720",
-                        (false, false) => "filew:>=1080 fileh:>=1080",
-                        (false, true) => "filew:>=1080 fileh:>=720",
+                        (true, false) => "filew:>2559 fileh:>1079",
+                        (true, true) => "filew:>1919 fileh:>719",
+                        (false, false) => "filew:>1079 fileh:>1079",
+                        (false, true) => "filew:>1079 fileh:>719",
                     };
                     params.extend_pairs([
                         ("action", "query"),
@@ -756,10 +756,10 @@ mod tests {
     fn wikimedia_size_filters_include_1080_and_target_ultrawide() {
         let search = |screen, q: &str, broad| query(&Source::Wikimedia.url(q, screen, true, 1, None, broad).unwrap(), "gsrsearch").unwrap();
         let wide = search((3840, 1080), "", false);
-        assert!(wide.starts_with("panorama ") && wide.contains("filew:>=2560 fileh:>=1080"), "{wide}");
-        assert!(search((3840, 1080), "city", true).contains("filew:>=1920 fileh:>=720"));
+        assert!(wide.starts_with("panorama ") && wide.contains("filew:>2559 fileh:>1079") && !wide.contains(">="), "{wide}");
+        assert!(search((3840, 1080), "city", true).contains("filew:>1919 fileh:>719"));
         let normal = search((1920, 1080), "", false);
-        assert!(normal.contains("Featured_pictures") && normal.contains("fileh:>=1080") && !normal.contains("fileh:>1080"), "{normal}");
+        assert!(normal.contains("Featured_pictures") && normal.contains("fileh:>1079") && !normal.contains("fileh:>1080"), "{normal}");
     }
 
     #[test]

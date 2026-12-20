@@ -909,6 +909,25 @@ async fn reconcile_spans(app: &AppHandle, monitors: &[Monitor], only_changed: bo
             config::SpanCheck::Suspend => {
                 if !span.suspended {
                     logging::log(&format!("Suspended span {id}: a display is disconnected or changed"));
+                    for m in &span.monitor_ids {
+                        live::close(app, m);
+                    }
+                    // Restore connected members' fallbacks while keeping the span & fallback records for reconnection.
+                    let fallbacks: Vec<Restore> = span
+                        .monitor_ids
+                        .iter()
+                        .filter(|m| monitors.iter().any(|cur| &cur.id == *m))
+                        .map(|m| {
+                            if let Some(a) = span.fallbacks.get(m) {
+                                Restore::Assignment(m.clone(), a.clone())
+                            } else if let Some(path) = span.system_wallpapers.get(m) {
+                                Restore::System(m.clone(), path.clone())
+                            } else {
+                                Restore::Nothing(m.clone())
+                            }
+                        })
+                        .collect();
+                    apply_restores(app, fallbacks).await;
                     if let Some(s) = lock(&state).data.span_assignments.get_mut(&id) {
                         s.suspended = true;
                     }
