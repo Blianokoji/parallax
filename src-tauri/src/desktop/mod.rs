@@ -11,12 +11,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// Overlapping area. Endpoints are widened to `i64` first: `x + width` overflows `i32`
-    /// for large or far-out rectangles.
-    pub fn overlap(&self, o: &Rect) -> i64 {
+    /// Overlapping area. Endpoints are widened to `i64` and area computed in `u64` so
+    /// neither `x + width` nor `w * h` can overflow even for full `u32::MAX` spans.
+    pub fn overlap(&self, o: &Rect) -> u64 {
         let w = (i64::from(self.x) + i64::from(self.width)).min(i64::from(o.x) + i64::from(o.width)) - i64::from(self.x).max(i64::from(o.x));
         let h = (i64::from(self.y) + i64::from(self.height)).min(i64::from(o.y) + i64::from(o.height)) - i64::from(self.y).max(i64::from(o.y));
-        if w <= 0 || h <= 0 { 0 } else { w * h }
+        if w <= 0 || h <= 0 { 0 } else { (w as u64) * (h as u64) }
     }
 }
 
@@ -90,5 +90,8 @@ mod tests {
         let neg = Rect { x: i32::MIN, y: i32::MIN, width: 10, height: 10 };
         assert_eq!(neg.overlap(&Rect { x: i32::MIN + 5, y: i32::MIN + 5, width: 10, height: 10 }), 25);
         assert_eq!(neg.overlap(&Rect { x: 0, y: 0, width: 10, height: 10 }), 0);
+        // Full-range two-axis overlap: u32::MAX^2 exceeds i64::MAX, so u64 is required.
+        let full = Rect { x: i32::MIN, y: i32::MIN, width: u32::MAX, height: u32::MAX };
+        assert_eq!(full.overlap(&full), u64::from(u32::MAX) * u64::from(u32::MAX));
     }
 }

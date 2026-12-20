@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Part of every key: bump it to invalidate all proxies and `.failed` markers.
-pub const PROXY_VERSION: u32 = 1;
+pub const PROXY_VERSION: u32 = 2;
 const BUCKETS: [u32; 4] = [720, 1080, 1440, 2160];
 /// Proxies are kept at most this large in total (least recently used go first)...
 const CACHE_CAP: u64 = 1536 * 1024 * 1024;
@@ -46,6 +46,10 @@ pub struct VideoInfo {
     /// As stored; what a stream copy keeps.
     pub coded_width: u32,
     pub coded_height: u32,
+    /// Rotation metadata in degrees (normalised to `0..360`).
+    pub rotation: i64,
+    /// Sample aspect ratio (width / height, `1.0` for square pixels).
+    pub sar: f64,
     pub codec: String,
     pub pix_fmt: String,
     pub color_transfer: String,
@@ -113,6 +117,8 @@ pub fn parse_info(json: &str) -> Option<VideoInfo> {
         height: even(h),
         coded_width: cw,
         coded_height: ch,
+        rotation,
+        sar,
         codec: video["codec_name"].as_str().unwrap_or_default().to_owned(),
         pix_fmt: video["pix_fmt"].as_str().unwrap_or_default().to_owned(),
         color_transfer: video["color_transfer"].as_str().unwrap_or_default().to_owned(),
@@ -476,22 +482,29 @@ impl Encoder {
     }
 }
 
-/// The encoders that really work here, best first. Probed once per session with a 0.1 s
-/// synthetic clip, so a listed-but-unusable hardware encoder is never tried for real.
-fn working_encoders() -> &'static [Encoder] {
+/// The encoders that really work here, best first. Probed once per session with a bounded
+/// 0.1 s synthetic clip so a hung or unusable hardware encoder can never wedge the worker.
+fn working_encoders(cancel: &AtomicBool) -> Vec<Encoder> {
     static CHAIN: OnceLock<Vec<Encoder>> = OnceLock::new();
-    CHAIN.get_or_init(|| {
-        Encoder::CHAIN
-            .into_iter()
-            .filter(|e| {
-                quiet("ffmpeg")
-                    .args(["-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=640x360:rate=30", "-c:v", e.name(), "-pix_fmt", "yuv420p", "-f", "null", "-"])
-                    .stdout(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
-            })
-            .collect()
-    })
+    if let Some(cached) = CHAIN.get() {
+        return cached.clone();
+    }
+    let mut found = Vec::new();
+    for e in Encoder::CHAIN {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut cmd = quiet("ffmpeg");
+        cmd.args(["-hide_banner", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=duration=0.1:size=640x360:rate=30", "-c:v", e.name(), "-pix_fmt", "yuv420p", "-f", "null", "-"]);
+        if run_bounded(cmd, cancel, PROBE_TIMEOUT).is_some() {
+            found.push(e);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let _ = CHAIN.set(found.clone());
+    found
 }
 
 /// The full ffmpeg argument list. `enc` is `None` only for a stream copy.
@@ -779,16 +792,16 @@ fn check_output(json: &str, expect: Expect, src: &VideoInfo, fps: f64) -> Result
             if (out.coded_width, out.coded_height) != (w, h) {
                 return Err(format!("size {}x{}, expected {w}x{h}", out.coded_width, out.coded_height));
             }
-            if (out.width, out.height) != (out.coded_width, out.coded_height) {
-                return Err(format!("displays as {}x{}: not square, upright pixels", out.width, out.height));
+            if out.rotation != 0 || (out.sar - 1.0).abs() > 0.01 {
+                return Err(format!("rotation {}° / SAR {:.3}: expected upright square pixels", out.rotation, out.sar));
             }
         }
         Expect::Copy => {
             if (out.coded_width, out.coded_height) != (src.coded_width, src.coded_height) {
                 return Err(format!("size {}x{}, expected {}x{}", out.coded_width, out.coded_height, src.coded_width, src.coded_height));
             }
-            if (out.width, out.height) != (src.width, src.height) {
-                return Err(format!("displays as {}x{}, source {}x{}", out.width, out.height, src.width, src.height));
+            if out.rotation != src.rotation || (out.sar - src.sar).abs() > 0.01 {
+                return Err(format!("rotation {}° / SAR {:.3}, source {}° / {:.3}", out.rotation, out.sar, src.rotation, src.sar));
             }
         }
     }
@@ -879,38 +892,33 @@ fn execute_with(dir: &Path, job: &Job, cancel: &AtomicBool, started: &dyn Fn(), 
             let _ = std::fs::remove_file(part);
         }
     };
-    // Best first: a stream copy, if that is what was decided, then each working encoder. A
-    // copy that fails to run or validate is not a failed job: the transcode is still to come.
+    // Best first: a stream copy (without waiting on hardware encoder probes), then each
+    // working encoder only if a transcode is actually needed.
     let transcode = match &action {
         ProxyAction::Transcode(plan) => plan.clone(),
         _ => transcode_plan(&info, &job.spec, job.fit),
     };
-    let mut attempts: Vec<(ProxyAction, Option<Encoder>)> = Vec::new();
-    if action == ProxyAction::Remux {
-        attempts.push((ProxyAction::Remux, None));
-    }
-    attempts.extend(working_encoders().iter().map(|e| (ProxyAction::Transcode(transcode.clone()), Some(*e))));
     let mut last = String::from("no H.264 encoder is available");
-    for (action, enc) in attempts {
+    let mut try_attempt = |attempt: ProxyAction, enc: Option<Encoder>| -> Option<Outcome> {
         if cancel.load(Ordering::Relaxed) {
             cleanup();
-            return Outcome::Cancelled;
+            return Some(Outcome::Cancelled);
         }
         let label = enc.map_or("copy", Encoder::name);
-        let (expect, fps): (Vec<Expect>, f64) = match &action {
+        let (expect, fps): (Vec<Expect>, f64) = match &attempt {
             ProxyAction::Transcode(plan) => (plan.outputs.iter().map(|o| Expect::Encoded(o.width, o.height)).collect(), plan.fps),
             _ => (vec![Expect::Copy], info.fps),
         };
-        let args = encode_args(&job.src, &info, &job.spec, job.fit, &action, enc, &parts);
+        let args = encode_args(&job.src, &info, &job.spec, job.fit, &attempt, enc, &parts);
         match run(&args, cancel) {
             Run::Cancelled => {
                 cleanup();
-                return Outcome::Cancelled;
+                return Some(Outcome::Cancelled);
             }
             Run::Failed(text) => {
                 cleanup();
                 last = format!("{label}: {text}");
-                continue;
+                return None;
             }
             Run::Done => {}
         }
@@ -918,20 +926,36 @@ fn execute_with(dir: &Path, job: &Job, cancel: &AtomicBool, started: &dyn Fn(), 
         let checked = parts.iter().zip(&expect).try_for_each(|(p, e)| validate(p, *e, &info, fps, cancel));
         if cancel.load(Ordering::Relaxed) {
             cleanup();
-            return Outcome::Cancelled;
+            return Some(Outcome::Cancelled);
         }
         match checked {
             Ok(()) => {
                 if let Err(e) = commit(&parts, &finals) {
                     cleanup();
-                    return Outcome::Failed(e);
+                    return Some(Outcome::Failed(e));
                 }
-                return Outcome::Ready(finals);
+                Some(Outcome::Ready(finals.clone()))
             }
             Err(why) => {
                 cleanup();
                 last = format!("{label}: {why}");
+                None
             }
+        }
+    };
+    if action == ProxyAction::Remux {
+        if let Some(outcome) = try_attempt(ProxyAction::Remux, None) {
+            return outcome;
+        }
+    }
+    let encoders = working_encoders(cancel);
+    if cancel.load(Ordering::Relaxed) {
+        cleanup();
+        return Outcome::Cancelled;
+    }
+    for enc in encoders {
+        if let Some(outcome) = try_attempt(ProxyAction::Transcode(transcode.clone()), Some(enc)) {
+            return outcome;
         }
     }
     // Remember the failure so a restart doesn't retry forever.
@@ -1061,6 +1085,8 @@ mod tests {
             height: 2160,
             coded_width: 3840,
             coded_height: 2160,
+            rotation: 0,
+            sar: 1.0,
             codec: "h264".into(),
             pix_fmt: "yuv420p".into(),
             color_transfer: "bt709".into(),
@@ -1869,5 +1895,22 @@ mod tests {
         assert!(cache.read_dir().unwrap().flatten().next().is_none(), "no .part, no proxy, no failure marker");
         assert!(job.ready(&cache).is_none() && !job.failed(&cache));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn check_output_validates_rotation_and_sar_directly() {
+        let src = with(|i| {
+            (i.width, i.height, i.coded_width, i.coded_height, i.rotation, i.sar) = (1080, 1080, 1080, 1080, 180, 1.0);
+        });
+        let rot180 = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1080,"height":1080,"sample_aspect_ratio":"1:1","r_frame_rate":"60/1","duration":"11.75","side_data_list":[{"rotation":180}]}]}"#;
+        // Transcode must reject 180° rotation even though display dimensions stay 1080x1080.
+        assert!(check_output(rot180, Expect::Encoded(1080, 1080), &src, 60.0).is_err());
+        // Copy must accept matching 180° rotation and reject stripped rotation.
+        assert!(check_output(rot180, Expect::Copy, &src, 60.0).is_ok());
+        let rot0 = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1080,"height":1080,"sample_aspect_ratio":"1:1","r_frame_rate":"60/1","duration":"11.75"}]}"#;
+        assert!(check_output(rot0, Expect::Copy, &src, 60.0).is_err());
+        // Transcode must reject a subtle non-square SAR that rounding would otherwise hide.
+        let bad_sar = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":100,"height":100,"sample_aspect_ratio":"102:100","r_frame_rate":"60/1","duration":"11.75"}]}"#;
+        assert!(check_output(bad_sar, Expect::Encoded(100, 100), &info(), 60.0).is_err());
     }
 }

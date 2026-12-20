@@ -768,6 +768,7 @@ async fn swap_in(app: &AppHandle, job: &proxy::Job) {
         match stage_proxy(app, job, &target, &routes, epoch_ms).await {
             Ok(staged) => (staged, ids, replaced),
             Err(e) => {
+                media.sync_proxies(&registry.routes());
                 logging::log(&format!("Stage optimized video for {}: {e}", job.target));
                 emit_proxy(app, &job.target, &job.item_id, "failed");
                 return;
