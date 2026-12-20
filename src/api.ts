@@ -21,6 +21,29 @@ export interface Monitor {
   ratioQuery: string;
 }
 
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Adjacent compatible displays that can share one wallpaper (src-tauri/src/monitors.rs). */
+export interface SpanGroup {
+  /** `span:<sorted member ids>` */
+  id: string;
+  /** Physical order: left to right, or top to bottom. */
+  monitorIds: string[];
+  /** Union bounding box, physical pixels. */
+  bounds: Rect;
+  axis: "horizontal" | "vertical";
+  orientation: Orientation;
+  /** e.g. "Display 1 + Display 2" */
+  label: string;
+  ratio: string;
+  ratioQuery: string | null;
+}
+
 export interface Item {
   id: string;
   kind: Kind;
@@ -40,32 +63,51 @@ export interface Assignment {
   appliedAt: number;
 }
 
-/** One logged apply. `missing` = a local file that is no longer on disk. */
+/** One wallpaper across a span's members; it owns them while active. */
+export interface SpanAssignment {
+  item: Item;
+  fit: Fit;
+  appliedAt: number;
+  monitorIds: string[];
+  axis: "horizontal" | "vertical";
+  bounds: Rect;
+  /** A member is disconnected, rotated or incompatible: kept, not shown. */
+  suspended: boolean;
+}
+
+/** One logged apply. `missing` = a local file that is no longer on disk. For spans,
+ * `monitorId`/`monitorName` are the span id and label; legacy entries have no target fields. */
 export interface RecentEntry {
   item: Item;
   monitorId: string;
   monitorName: string;
   fit: Fit;
   appliedAt: number;
+  targetKind?: "monitor" | "span";
+  targetId?: string;
   missing: boolean;
 }
 
 export interface Page {
   items: Item[];
   lastPage: number;
+  /** Widened provider filters (sparse narrow results); pass it back for later pages. */
+  broad: boolean;
 }
 
 export const inTauri = "__TAURI_INTERNALS__" in window;
 
 const real = {
   monitors: () => invoke<Monitor[]>("get_monitors"),
-  searchOnline: (source: OnlineSource, query: string, width: number, height: number, matchRatio: boolean, page: number) =>
-    invoke<Page>("search_online", { source, query, width, height, matchRatio, page }),
+  spans: () => invoke<SpanGroup[]>("get_spans"),
+  searchOnline: (source: OnlineSource, query: string, width: number, height: number, matchRatio: boolean, page: number, broad: boolean) =>
+    invoke<Page>("search_online", { source, query, width, height, matchRatio, page, broad }),
   getPixabayKey: () => invoke<boolean>("get_pixabay_key"),
   setPixabayKey: (key: string) => invoke<void>("set_pixabay_key", { key }),
   local: (width: number, height: number) => invoke<Item[]>("get_local", { width, height }),
   removeLocal: (id: string) => invoke<void>("remove_local", { id }),
   assignments: () => invoke<Record<string, Assignment>>("get_assignments"),
+  spanAssignments: () => invoke<Record<string, SpanAssignment>>("get_span_assignments"),
   recent: (width: number, height: number) => invoke<RecentEntry[]>("get_recent", { width, height }),
   removeRecent: (appliedAt: number, itemId: string, monitorId: string) => invoke<void>("remove_recent", { appliedAt, itemId, monitorId }),
   clearRecent: () => invoke<void>("clear_recent"),
@@ -74,6 +116,8 @@ const real = {
   desktopReady: () => invoke<boolean>("desktop_status"),
   apply: (monitorId: string, item: Item, fit: Fit) => invoke<void>("apply", { monitorId, item, fit }),
   clear: (monitorId: string) => invoke<void>("clear", { monitorId }),
+  applySpan: (spanId: string, item: Item, fit: Fit) => invoke<void>("apply_span", { spanId, item, fit }),
+  splitSpan: (spanId: string) => invoke<void>("split_span", { spanId }),
   // The file picker runs in Rust so the webview can never name arbitrary paths.
   importFiles: () => invoke<Item[]>("import_files"),
   mediaBase: () => invoke<string>("get_media_base"),

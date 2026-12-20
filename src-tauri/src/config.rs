@@ -1,9 +1,10 @@
 //! Persisted settings: per-monitor assignments and the local library.
+use crate::desktop::Rect;
 use crate::library::Item;
-use crate::monitors::Monitor;
+use crate::monitors::{Monitor, SpanAxis};
 use std::io::Write;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +37,140 @@ pub struct Assignment {
     pub applied_at: u64,
 }
 
+/// One wallpaper across a span group's members. While it is active it owns every member:
+/// no member has an individual assignment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpanAssignment {
+    pub item: Item,
+    #[serde(default)]
+    pub fit: Fit,
+    pub applied_at: u64,
+    /// Members in physical order.
+    pub monitor_ids: Vec<String>,
+    pub axis: SpanAxis,
+    /// Union bounds and member rects when last applied; a change means rebuild.
+    pub bounds: Rect,
+    pub rects: Vec<Rect>,
+    /// Slice generation for a static span (`$APPCACHE/slices/<generation>`).
+    #[serde(default)]
+    pub generation: Option<String>,
+    /// Individual assignments the span displaced, restored when it dissolves.
+    #[serde(default)]
+    pub fallbacks: BTreeMap<String, Assignment>,
+    /// OS wallpaper paths of members that had no assignment, restored when it dissolves.
+    #[serde(default)]
+    pub system_wallpapers: BTreeMap<String, String>,
+    /// A member is disconnected, rotated or no longer compatible: kept, not shown.
+    #[serde(default)]
+    pub suspended: bool,
+}
+
+/// What a member display gets back when a span dissolves.
+#[derive(Debug, Clone)]
+pub enum Restore {
+    Assignment(String, Assignment),
+    System(String, String),
+    /// Nothing recorded: only its live window closes.
+    Nothing(String),
+}
+
+impl Restore {
+    pub fn monitor_id(&self) -> &str {
+        match self {
+            Self::Assignment(id, _) | Self::System(id, _) | Self::Nothing(id) => id,
+        }
+    }
+}
+
+/// The span (active or suspended) that owns `monitor_id`.
+pub fn owning_span<'a>(spans: &'a BTreeMap<String, SpanAssignment>, monitor_id: &str) -> Option<&'a str> {
+    spans.iter().find(|(_, s)| s.monitor_ids.iter().any(|m| m == monitor_id)).map(|(id, _)| id.as_str())
+}
+
+/// Removes span `id`. Members other than `except` get their fallback back as an individual
+/// assignment (or their OS wallpaper); the caller applies the returned restores.
+pub fn dissolve_span(data: &mut Config, id: &str, except: Option<&str>) -> Vec<Restore> {
+    let Some(mut span) = data.span_assignments.remove(id) else { return Vec::new() };
+    span.monitor_ids
+        .iter()
+        .filter(|m| Some(m.as_str()) != except)
+        .map(|m| {
+            if let Some(a) = span.fallbacks.remove(m) {
+                data.assignments.insert(m.clone(), a.clone());
+                Restore::Assignment(m.clone(), a)
+            } else if let Some(path) = span.system_wallpapers.remove(m) {
+                Restore::System(m.clone(), path)
+            } else {
+                Restore::Nothing(m.clone())
+            }
+        })
+        .collect()
+}
+
+/// Installs `span` (whose fallbacks are empty) as the single owner of its members: their
+/// individual assignments become its fallbacks, spans sharing a member dissolve (their
+/// fallbacks carry over for shared members, the rest are restored), and members without
+/// either record their current OS wallpaper from `system`. Returns restores for displaced
+/// non-members.
+pub fn take_span(data: &mut Config, mut span: SpanAssignment, system: &BTreeMap<String, String>) -> Vec<Restore> {
+    let members: BTreeSet<String> = span.monitor_ids.iter().cloned().collect();
+    let intersecting: Vec<String> = data.span_assignments.iter().filter(|(_, s)| s.monitor_ids.iter().any(|m| members.contains(m))).map(|(id, _)| id.clone()).collect();
+    let mut restores = Vec::new();
+    for id in intersecting {
+        let mut old = data.span_assignments.remove(&id).expect("listed above");
+        for m in &old.monitor_ids {
+            if members.contains(m) {
+                if let Some(a) = old.fallbacks.remove(m) {
+                    span.fallbacks.insert(m.clone(), a);
+                } else if let Some(path) = old.system_wallpapers.remove(m) {
+                    span.system_wallpapers.insert(m.clone(), path);
+                }
+            }
+        }
+        data.span_assignments.insert(id.clone(), old);
+        restores.extend(dissolve_span(data, &id, None).into_iter().filter(|r| !members.contains(r.monitor_id())));
+    }
+    for m in &span.monitor_ids {
+        if let Some(a) = data.assignments.remove(m) {
+            span.fallbacks.insert(m.clone(), a);
+        } else if !span.fallbacks.contains_key(m) && !span.system_wallpapers.contains_key(m) {
+            if let Some(path) = system.get(m) {
+                span.system_wallpapers.insert(m.clone(), path.clone());
+            }
+        }
+    }
+    data.span_assignments.insert(span_id(&span.monitor_ids), span);
+    restores
+}
+
+/// What a saved span needs on the current layout. `current` holds its members' rects
+/// when the span is still detected there (same members, still compatible), else `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanCheck {
+    /// A member is disconnected, rotated or incompatible: suspend and keep.
+    Suspend,
+    /// Show it: first time, after suspension, or rebuilt because the geometry shifted.
+    Show,
+    /// Already showing this geometry.
+    Keep,
+}
+
+pub fn check_span(span: &SpanAssignment, current: Option<&[Rect]>, only_changed: bool) -> SpanCheck {
+    match current {
+        None => SpanCheck::Suspend,
+        Some(rects) if only_changed && !span.suspended && span.rects == rects => SpanCheck::Keep,
+        Some(_) => SpanCheck::Show,
+    }
+}
+
+/// `span:<sorted member ids>`, as `monitors::detect_spans` names groups.
+pub fn span_id(monitor_ids: &[String]) -> String {
+    let mut sorted: Vec<&str> = monitor_ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    format!("span:{}", sorted.join("|"))
+}
+
 /// Most recent wallpapers kept in history.
 pub const RECENT_CAP: usize = 50;
 
@@ -49,6 +184,18 @@ pub struct RecentEntry {
     #[serde(default)]
     pub fit: Fit,
     pub applied_at: u64,
+    /// `None` for entries logged before spans existed: a single display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<TargetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+    Monitor,
+    Span,
 }
 
 impl RecentEntry {
@@ -76,6 +223,9 @@ pub struct Config {
     pub pixabay_api_key: Option<String>,
     #[serde(default)]
     pub assignments: BTreeMap<String, Assignment>,
+    /// span id -> wallpaper spanning those displays.
+    #[serde(default)]
+    pub span_assignments: BTreeMap<String, SpanAssignment>,
     #[serde(default)]
     pub local: Vec<Item>,
     #[serde(default)]
@@ -91,10 +241,26 @@ impl std::fmt::Debug for Config {
             .field("autostart_initialized", &self.autostart_initialized)
             .field("pixabay_api_key", &self.pixabay_api_key.as_ref().map(|_| "<redacted>"))
             .field("assignments", &self.assignments)
+            .field("span_assignments", &self.span_assignments)
             .field("local", &self.local)
             .field("recent", &self.recent)
             .field("next_local_id", &self.next_local_id)
             .finish()
+    }
+}
+
+impl Config {
+    /// Every item the backend holds a record of: history, then assignments (individual,
+    /// spanned and span fallbacks), then the library. Local files, posters and media routes
+    /// are authorized only from these.
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        let spans = self.span_assignments.values().flat_map(|s| std::iter::once(&s.item).chain(s.fallbacks.values().map(|a| &a.item)));
+        self.recent.iter().map(|r| &r.item).chain(self.assignments.values().map(|a| &a.item)).chain(spans).chain(self.local.iter())
+    }
+
+    pub fn items_mut(&mut self) -> impl Iterator<Item = &mut Item> {
+        let spans = self.span_assignments.values_mut().flat_map(|s| std::iter::once(&mut s.item).chain(s.fallbacks.values_mut().map(|a| &mut a.item)));
+        self.recent.iter_mut().map(|r| &mut r.item).chain(self.assignments.values_mut().map(|a| &mut a.item)).chain(spans).chain(self.local.iter_mut())
     }
 }
 
@@ -141,9 +307,7 @@ impl Store {
     /// Hands out the next `local-<n>` number. Ids still held by a library entry or an
     /// assignment, and every id handed out before, are skipped.
     pub fn take_local_id(&mut self) -> u64 {
-        let assigned = self.data.assignments.values().map(|a| &a.item);
-        let recent = self.data.recent.iter().map(|r| &r.item);
-        let used = self.data.local.iter().chain(assigned).chain(recent).filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
+        let used = self.data.items().filter_map(|i| i.id.strip_prefix("local-")?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
         let id = used.max(self.data.next_local_id);
         self.data.next_local_id = id + 1;
         id
@@ -178,7 +342,192 @@ mod tests {
             monitor_name: "Display 1".into(),
             fit: Fit::Cover,
             applied_at: at,
+            target_kind: None,
+            target_id: None,
         }
+    }
+
+    fn wall(id: &str) -> Item {
+        Item { id: id.into(), kind: Kind::Image, title: id.into(), thumb: id.into(), src: format!("https://w.wallhaven.cc/{id}.jpg"), width: 3840, height: 1080, origin: "wallhaven".into(), score: None }
+    }
+
+    fn assigned(id: &str) -> Assignment {
+        Assignment { item: wall(id), fit: Fit::Cover, applied_at: 1 }
+    }
+
+    fn rect(x: i32) -> Rect {
+        Rect { x, y: 0, width: 1920, height: 1080 }
+    }
+
+    fn span(item: &str, members: &[&str]) -> SpanAssignment {
+        SpanAssignment {
+            item: wall(item),
+            fit: Fit::Cover,
+            applied_at: 2,
+            monitor_ids: members.iter().map(|m| m.to_string()).collect(),
+            axis: SpanAxis::Horizontal,
+            bounds: Rect { x: 0, y: 0, width: 1920 * members.len() as u32, height: 1080 },
+            rects: (0..members.len() as i32).map(|i| rect(1920 * i)).collect(),
+            generation: Some("1-1-0".into()),
+            fallbacks: BTreeMap::new(),
+            system_wallpapers: BTreeMap::new(),
+            suspended: false,
+        }
+    }
+
+    fn ids<T>(map: &BTreeMap<String, T>) -> Vec<&str> {
+        map.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn legacy_config_loads_without_spans_and_spans_round_trip() {
+        let legacy = r#"{"assignments":{},"local":[],"recent":[{"item":{"id":"a","kind":"image","title":"a","thumb":"a","src":"a","width":1,"height":1,"origin":"wallhaven"},"monitorId":"D1","monitorName":"Display 1","appliedAt":3}]}"#;
+        let cfg: Config = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.span_assignments.is_empty());
+        assert_eq!((cfg.recent[0].target_kind, cfg.recent[0].target_id.as_deref()), (None, None));
+        // Legacy entries re-serialise without the new keys.
+        assert!(!serde_json::to_string(&cfg.recent[0]).unwrap().contains("targetKind"));
+
+        let mut cfg = Config::default();
+        let mut s = span("pano", &["D1", "D2"]);
+        s.fallbacks.insert("D1".into(), assigned("old"));
+        s.system_wallpapers.insert("D2".into(), r"C:\Windows\Web\img0.jpg".into());
+        cfg.span_assignments.insert(span_id(&s.monitor_ids), s);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""spanAssignments":{"span:D1|D2":"#) && json.contains(r#""systemWallpapers""#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        let s = &back.span_assignments["span:D1|D2"];
+        assert_eq!((s.fallbacks["D1"].item.id.as_str(), s.generation.as_deref(), s.suspended), ("old", Some("1-1-0"), false));
+    }
+
+    #[test]
+    fn taking_a_span_moves_member_assignments_into_fallbacks() {
+        let mut cfg = Config::default();
+        cfg.assignments.insert("D1".into(), assigned("a"));
+        cfg.assignments.insert("D3".into(), assigned("portrait"));
+        let system = BTreeMap::from([("D2".to_string(), "C:/sys.jpg".to_string())]);
+        let restores = take_span(&mut cfg, span("pano", &["D1", "D2"]), &system);
+        assert!(restores.is_empty());
+        assert_eq!(ids(&cfg.assignments), ["D3"]);
+        let s = &cfg.span_assignments["span:D1|D2"];
+        assert_eq!(ids(&s.fallbacks), ["D1"]);
+        assert_eq!(s.system_wallpapers, BTreeMap::from([("D2".to_string(), "C:/sys.jpg".to_string())]));
+        assert_eq!(owning_span(&cfg.span_assignments, "D2"), Some("span:D1|D2"));
+        assert_eq!(owning_span(&cfg.span_assignments, "D3"), None);
+    }
+
+    #[test]
+    fn intersecting_span_dissolves_and_restores_only_displaced_non_members() {
+        let mut cfg = Config::default();
+        cfg.assignments.insert("D1".into(), assigned("a"));
+        cfg.assignments.insert("D3".into(), assigned("c"));
+        take_span(&mut cfg, span("pair", &["D2", "D3"]), &BTreeMap::from([("D2".to_string(), "C:/sys2.jpg".to_string())]));
+        // The triple takes over D2 + D3 and D1.
+        let restores = take_span(&mut cfg, span("triple", &["D1", "D2", "D3"]), &BTreeMap::new());
+        assert!(restores.is_empty());
+        assert_eq!(ids(&cfg.span_assignments), ["span:D1|D2|D3"]);
+        let s = &cfg.span_assignments["span:D1|D2|D3"];
+        assert_eq!(ids(&s.fallbacks), ["D1", "D3"]);
+        assert_eq!(s.system_wallpapers["D2"], "C:/sys2.jpg");
+        assert!(cfg.assignments.is_empty());
+
+        // Now the pair D1 + D2 displaces D3, which gets its own wallpaper back.
+        let restores = take_span(&mut cfg, span("left", &["D1", "D2"]), &BTreeMap::new());
+        assert_eq!(restores.len(), 1);
+        assert!(matches!(&restores[0], Restore::Assignment(m, a) if m == "D3" && a.item.id == "c"));
+        assert_eq!(ids(&cfg.assignments), ["D3"]);
+        assert_eq!(ids(&cfg.span_assignments), ["span:D1|D2"]);
+        assert_eq!(ids(&cfg.span_assignments["span:D1|D2"].fallbacks), ["D1"]);
+    }
+
+    #[test]
+    fn reapplying_the_same_span_keeps_its_fallbacks() {
+        let mut cfg = Config::default();
+        cfg.assignments.insert("D1".into(), assigned("a"));
+        take_span(&mut cfg, span("one", &["D1", "D2"]), &BTreeMap::new());
+        let restores = take_span(&mut cfg, span("two", &["D1", "D2"]), &BTreeMap::from([("D1".to_string(), "C:/tile.png".to_string())]));
+        assert!(restores.is_empty());
+        let s = &cfg.span_assignments["span:D1|D2"];
+        assert_eq!((s.item.id.as_str(), s.fallbacks["D1"].item.id.as_str()), ("two", "a"));
+        assert!(s.system_wallpapers.is_empty());
+    }
+
+    #[test]
+    fn split_and_member_apply_restore_fallbacks() {
+        let mut base = Config::default();
+        base.assignments.insert("D1".into(), assigned("a"));
+        take_span(&mut base, span("pano", &["D1", "D2", "D3"]), &BTreeMap::from([("D2".to_string(), "C:/sys.jpg".to_string())]));
+
+        let mut split = base.clone();
+        let restores = dissolve_span(&mut split, "span:D1|D2|D3", None);
+        assert!(split.span_assignments.is_empty());
+        assert_eq!(ids(&split.assignments), ["D1"]);
+        let kinds: Vec<_> = restores.iter().map(|r| match r {
+            Restore::Assignment(m, _) => format!("{m}=assignment"),
+            Restore::System(m, p) => format!("{m}={p}"),
+            Restore::Nothing(m) => format!("{m}=nothing"),
+        }).collect();
+        assert_eq!(kinds, ["D1=assignment", "D2=C:/sys.jpg", "D3=nothing"]);
+
+        // Applying to D2 alone: D2's fallback is dropped (it gets the new wallpaper).
+        let mut member = base.clone();
+        let restores = dissolve_span(&mut member, "span:D1|D2|D3", Some("D2"));
+        assert_eq!(restores.iter().map(Restore::monitor_id).collect::<Vec<_>>(), ["D1", "D3"]);
+        assert!(member.span_assignments.is_empty());
+        assert!(dissolve_span(&mut member, "span:missing", None).is_empty());
+    }
+
+    #[test]
+    fn failed_save_rollback_restores_the_previous_state_exactly() {
+        let mut cfg = Config::default();
+        cfg.assignments.insert("D1".into(), assigned("a"));
+        let previous = cfg.clone();
+        take_span(&mut cfg, span("pano", &["D1", "D2"]), &BTreeMap::new());
+        cfg = previous.clone();
+        assert_eq!(serde_json::to_string(&cfg).unwrap(), serde_json::to_string(&previous).unwrap());
+    }
+
+    #[test]
+    fn spans_suspend_when_members_vanish_or_rotate_and_rebuild_when_shifted() {
+        use crate::monitors::{describe, detect_spans};
+        let mon = |id: &str, x: i32, w: u32, h: u32| Monitor { id: id.into(), ..describe(0, Some(id), x, 0, w, h, 1.0, false) };
+        let saved = span("pano", &["D1", "D2"]);
+        let check = |ms: &[Monitor], only_changed| {
+            let group = detect_spans(ms).into_iter().find(|g| g.id == "span:D1|D2");
+            let rects: Option<Vec<Rect>> = group.map(|g| g.monitor_ids.iter().map(|id| crate::monitors::rect_of(ms.iter().find(|m| &m.id == id).unwrap())).collect());
+            check_span(&saved, rects.as_deref(), only_changed)
+        };
+        let layout = [mon("D1", 0, 1920, 1080), mon("D2", 1920, 1920, 1080)];
+        assert_eq!(check(&layout, true), SpanCheck::Keep);
+        assert_eq!(check(&layout, false), SpanCheck::Show);
+        assert_eq!(check(&layout[..1], true), SpanCheck::Suspend); // unplugged
+        assert_eq!(check(&[mon("D1", 0, 1920, 1080), mon("D2", 1920, 1080, 1920)], true), SpanCheck::Suspend); // rotated
+        assert_eq!(check(&[mon("D1", 0, 1920, 1080), mon("D2", 1930, 1920, 1080)], true), SpanCheck::Show); // shifted 10 px
+        let mut suspended = saved.clone();
+        suspended.suspended = true;
+        assert_eq!(check_span(&suspended, Some(&saved.rects), true), SpanCheck::Show); // replugged
+    }
+
+    #[test]
+    fn one_recent_entry_per_span_apply() {
+        let mut recent = vec![];
+        let span_entry = |at| RecentEntry { target_kind: Some(TargetKind::Span), target_id: Some("span:D1|D2".into()), ..entry("pano", "span:D1|D2", at) };
+        record_recent(&mut recent, span_entry(1), 50);
+        record_recent(&mut recent, entry("pano", "D1", 2), 50);
+        record_recent(&mut recent, span_entry(3), 50);
+        let order: Vec<_> = recent.iter().map(|e| (e.monitor_id.as_str(), e.applied_at, e.target_kind)).collect();
+        assert_eq!(order, [("span:D1|D2", 3, Some(TargetKind::Span)), ("D1", 2, None)]);
+    }
+
+    #[test]
+    fn items_cover_spans_and_their_fallbacks() {
+        let mut cfg = Config::default();
+        cfg.assignments.insert("D1".into(), assigned("a"));
+        take_span(&mut cfg, span("pano", &["D1", "D2"]), &BTreeMap::new());
+        let ids: Vec<_> = cfg.items().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["pano", "a"]);
+        cfg.items_mut().for_each(|i| i.width = 7);
+        assert!(cfg.items().all(|i| i.width == 7));
     }
 
     #[test]

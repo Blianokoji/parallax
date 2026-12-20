@@ -1,6 +1,6 @@
 //! Windows: IDesktopWallpaper for static images, WorkerW re-parenting for live windows.
 use super::{best_match, Rect};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -60,19 +60,87 @@ fn monitor_devices(dw: &IDesktopWallpaper) -> Result<Vec<(String, Rect)>, String
     }
 }
 
-pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
-    let abs = shell_path(&std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?);
-    unsafe {
-        // RPC_E_CHANGED_MODE (already MTA) still leaves COM usable; only balance our own init.
-        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
-        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| format!("IDesktopWallpaper unavailable: {e}"))?;
-        let displays = monitor_devices(&dw)?;
-        let rects: Vec<_> = displays.iter().map(|(_, rect)| *rect).collect();
+/// One COM session with the display list, for setting several monitors consistently.
+struct Session {
+    _com: ComGuard,
+    dw: IDesktopWallpaper,
+    displays: Vec<(String, Rect)>,
+}
+
+impl Session {
+    fn open() -> Result<Self, String> {
+        unsafe {
+            // RPC_E_CHANGED_MODE (already MTA) still leaves COM usable; only balance our own init.
+            let com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+            let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| format!("IDesktopWallpaper unavailable: {e}"))?;
+            let displays = monitor_devices(&dw)?;
+            Ok(Self { _com: com, dw, displays })
+        }
+    }
+
+    fn device(&self, rect: Rect) -> Result<&str, String> {
+        let rects: Vec<_> = self.displays.iter().map(|(_, r)| *r).collect();
         let idx = best_match(&rect, &rects).ok_or("No matching display found for this screen.")?;
-        dw.SetWallpaper(&HSTRING::from(displays[idx].0.as_str()), &HSTRING::from(abs.as_str())).map_err(|e| format!("Setting wallpaper failed: {e}"))?;
-        dw.SetPosition(DWPOS_FILL).map_err(|e| e.to_string())?;
+        Ok(&self.displays[idx].0)
+    }
+
+    fn current(&self, device: &str) -> Option<String> {
+        unsafe {
+            let p = self.dw.GetWallpaper(&HSTRING::from(device)).ok()?;
+            let path = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as _));
+            path
+        }
+    }
+
+    fn set(&self, device: &str, path: &str) -> Result<(), String> {
+        unsafe { self.dw.SetWallpaper(&HSTRING::from(device), &HSTRING::from(path)) }.map_err(|e| format!("Setting wallpaper failed: {e}"))
+    }
+
+    /// Position is system-wide: switch to Fill only when it is something else.
+    fn ensure_fill(&self) -> Result<(), String> {
+        unsafe {
+            if self.dw.GetPosition().ok() != Some(DWPOS_FILL) {
+                self.dw.SetPosition(DWPOS_FILL).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shell_abs(path: &Path) -> Result<String, String> {
+    Ok(shell_path(&std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?))
+}
+
+pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
+    let abs = shell_abs(path)?;
+    let session = Session::open()?;
+    session.set(session.device(rect)?, &abs)?;
+    session.ensure_fill()
+}
+
+pub fn set_tiles(tiles: &[(Rect, PathBuf)]) -> Result<(), String> {
+    let abs = tiles.iter().map(|(rect, path)| Ok((*rect, shell_abs(path)?))).collect::<Result<Vec<_>, String>>()?;
+    let session = Session::open()?;
+    let devices = abs.iter().map(|(rect, _)| session.device(*rect).map(str::to_owned)).collect::<Result<Vec<_>, String>>()?;
+    let prior: Vec<Option<String>> = devices.iter().map(|d| session.current(d)).collect();
+    for (i, (device, (_, path))) in devices.iter().zip(&abs).enumerate() {
+        if let Err(error) = session.set(device, path).and_then(|()| session.ensure_fill()) {
+            // Roll back the members already changed, newest first.
+            for (device, prior) in devices[..=i].iter().zip(&prior).rev() {
+                if let Some(prior) = prior.as_deref().filter(|p| !p.is_empty()) {
+                    let _ = session.set(device, prior);
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+pub fn current_wallpapers() -> Vec<(Rect, String)> {
+    let Ok(session) = Session::open() else { return Vec::new() };
+    session.displays.iter().filter_map(|(device, rect)| Some((*rect, session.current(device).filter(|p| !p.is_empty())?))).collect()
 }
 
 unsafe extern "system" fn find_defview_host(top: HWND, out: LPARAM) -> BOOL {

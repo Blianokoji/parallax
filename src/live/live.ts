@@ -1,5 +1,5 @@
 // OWNER: Neon. Entry for live.html.
-import { SCENES, mountScene, type SceneHandle } from "./scenes";
+import { SCENES, mountScene, type SceneHandle, type SpanView } from "./scenes";
 
 type FitMode = "cover" | "contain" | "fill";
 
@@ -13,7 +13,73 @@ function parseFit(raw: string | null): FitMode {
   return "cover";
 }
 
-function mountVideo(src: string, fit: FitMode): () => void {
+/** Span member parameters from src-tauri/src/live.rs `span_query`; null for a single display. */
+function parseSpan(params: URLSearchParams): SpanView | null {
+  if (!params.has("spanW")) return null;
+  const [x, y, width, height, monW, monH, epochMs] = ["spanX", "spanY", "spanW", "spanH", "monW", "monH", "spanEpochMs"].map((k) => Number(params.get(k)));
+  if (![x, y, width, height, monW, monH, epochMs].every(Number.isFinite) || width <= 0 || height <= 0 || monW <= 0 || monH <= 0) {
+    console.warn("[parallax-live] invalid span parameters, showing this display alone");
+    return null;
+  }
+  return { x, y, width, height, monW, monH, epochMs };
+}
+
+/** Drift beyond this nudges playback speed; beyond SEEK_DRIFT it jumps. */
+const MAX_DRIFT = 0.04;
+const SEEK_DRIFT = 1;
+
+/** Crops one member's part of the union: the video is laid out at union size inside an
+ * overflow-hidden viewport the size of this display, offset by the member's position. */
+function layoutSpan(video: HTMLVideoElement, span: SpanView): () => void {
+  const viewport = document.createElement("div");
+  Object.assign(viewport.style, { position: "fixed", inset: "0", overflow: "hidden", background: "#0e1013" });
+  video.style.position = "absolute";
+  const place = () => {
+    // CSS pixels per physical pixel (1 / devicePixelRatio, measured so rounding can't drift).
+    const k = window.innerWidth > 0 ? window.innerWidth / span.monW : 1 / (window.devicePixelRatio || 1);
+    Object.assign(video.style, { left: `${-span.x * k}px`, top: `${-span.y * k}px`, width: `${span.width * k}px`, height: `${span.height * k}px` });
+  };
+  place();
+  window.addEventListener("resize", place);
+  document.body.appendChild(viewport);
+  viewport.appendChild(video);
+  return () => {
+    window.removeEventListener("resize", place);
+    viewport.remove();
+  };
+}
+
+/** Keeps every member on the shared wall clock: position = (now - epoch) mod duration. */
+function spanClockPos(epochMs: number, duration: number): number {
+  return ((((Date.now() - epochMs) / 1000) % duration) + duration) % duration;
+}
+
+function clockSync(video: HTMLVideoElement, epochMs: number): () => void {
+  const correct = () => {
+    const d = video.duration;
+    if (!Number.isFinite(d) || d <= 0 || video.paused || video.seeking || video.readyState < 2) return;
+    const target = spanClockPos(epochMs, d);
+    let drift = video.currentTime - target;
+    if (drift > d / 2) drift -= d; // across the loop point
+    if (drift < -d / 2) drift += d;
+    if (Math.abs(drift) > SEEK_DRIFT) {
+      video.currentTime = target;
+      video.playbackRate = 1;
+    } else if (Math.abs(drift) > MAX_DRIFT) {
+      video.playbackRate = drift > 0 ? 0.95 : 1.05;
+    } else {
+      video.playbackRate = 1;
+    }
+  };
+  const timer = window.setInterval(correct, 250);
+  video.addEventListener("playing", correct);
+  return () => {
+    window.clearInterval(timer);
+    video.removeEventListener("playing", correct);
+  };
+}
+
+function mountVideo(src: string, fit: FitMode, span: SpanView | null): () => void {
   const video = document.createElement("video");
   video.muted = true;
   video.setAttribute("muted", "");
@@ -44,6 +110,7 @@ function mountVideo(src: string, fit: FitMode): () => void {
   };
   // One listener for every reload, so repeated failures never stack callbacks.
   const onMetadata = () => {
+    if (span && Number.isFinite(video.duration) && video.duration > 0) resumeAt = spanClockPos(span.epochMs, video.duration);
     if (resumeAt === undefined) return;
     video.currentTime = resumeAt;
     resumeAt = undefined;
@@ -85,10 +152,13 @@ function mountVideo(src: string, fit: FitMode): () => void {
   video.addEventListener("stalled", onStalled);
   video.addEventListener("playing", onPlaying);
   document.addEventListener("visibilitychange", syncPlayback);
-  document.body.appendChild(video);
+  const unlayout = span ? layoutSpan(video, span) : (document.body.appendChild(video), () => {});
+  const unsync = span ? clockSync(video, span.epochMs) : () => {};
   syncPlayback();
 
   return () => {
+    unsync();
+    unlayout();
     document.removeEventListener("visibilitychange", syncPlayback);
     video.removeEventListener("error", onError);
     video.removeEventListener("loadedmetadata", onMetadata);
@@ -105,6 +175,7 @@ function mountVideo(src: string, fit: FitMode): () => void {
 function bootstrap(): void {
   const params = new URLSearchParams(window.location.search);
   const kind = params.get("kind");
+  const span = parseSpan(params);
 
   let cleanup: (() => void) | null = null;
 
@@ -116,7 +187,7 @@ function bootstrap(): void {
     }
     const canvas = document.createElement("canvas");
     document.body.appendChild(canvas);
-    const handle: SceneHandle = mountScene(canvas, id);
+    const handle: SceneHandle = mountScene(canvas, id, span ?? undefined);
     cleanup = () => {
       handle.dispose();
       canvas.remove();
@@ -128,7 +199,7 @@ function bootstrap(): void {
       return;
     }
     const fit = parseFit(params.get("fit"));
-    cleanup = mountVideo(src, fit);
+    cleanup = mountVideo(src, fit, span);
   } else {
     console.error(
       `[parallax-live] missing or unsupported kind parameter: "${kind ?? ""}"`

@@ -9,6 +9,21 @@ export interface SceneHandle {
   dispose(): void;
 }
 
+/** One member window of a spanned scene, in physical pixels (OS coordinates, y down). */
+export interface SpanView {
+  /** Member origin inside the union. */
+  x: number;
+  y: number;
+  /** Union size. */
+  width: number;
+  height: number;
+  /** Member size. */
+  monW: number;
+  monH: number;
+  /** Shared wall-clock start: every member computes the same scene time. */
+  epochMs: number;
+}
+
 interface SceneDefinition extends SceneMeta {
   fragmentBody: string;
   fallbackGradient: string;
@@ -25,8 +40,15 @@ const COMMON_GLSL = `#version 300 es
 precision highp float;
 
 uniform float u_time;
-uniform vec2 u_res;
+// Spans: this window's offset inside the union (bottom-up, drawing-buffer pixels) and the
+// union's size. A single display has offset 0 and its own size.
+uniform vec2 u_span_offset;
+uniform vec2 u_span_res;
 out vec4 fragColor;
+
+vec4 spanFragCoord() {
+  return vec4(gl_FragCoord.xy + u_span_offset, gl_FragCoord.zw);
+}
 
 mat2 rot(float a) {
   float c = cos(a), s = sin(a);
@@ -96,10 +118,10 @@ const SCENE_DEFS: readonly SceneDefinition[] = [
       "radial-gradient(ellipse 85% 55% at 50% 42%, #0e4f4c 0%, #0a1f36 45%, #030712 100%)",
     fragmentBody: `
 void main() {
-  vec2 res = max(u_res, vec2(1.0));
-  vec2 uv = gl_FragCoord.xy / res;
+  vec2 res = max(u_span_res, vec2(1.0));
+  vec2 uv = spanFragCoord().xy / res;
   float minRes = min(res.x, res.y);
-  vec2 p = (gl_FragCoord.xy - 0.5 * res) / minRes;
+  vec2 p = (spanFragCoord().xy - 0.5 * res) / minRes;
   float portrait = smoothstep(1.05, 0.75, res.x / res.y);
   float t = u_time;
 
@@ -171,10 +193,10 @@ void main() {
       "linear-gradient(180deg, #0b1626 0%, #152b44 38%, #0d1d31 68%, #050a14 100%)",
     fragmentBody: `
 void main() {
-  vec2 res = max(u_res, vec2(1.0));
-  vec2 uv = gl_FragCoord.xy / res;
+  vec2 res = max(u_span_res, vec2(1.0));
+  vec2 uv = spanFragCoord().xy / res;
   float minRes = min(res.x, res.y);
-  vec2 p = (gl_FragCoord.xy - 0.5 * res) / minRes;
+  vec2 p = (spanFragCoord().xy - 0.5 * res) / minRes;
   float portrait = smoothstep(1.05, 0.75, res.x / res.y);
   float t = u_time;
 
@@ -247,10 +269,10 @@ void main() {
       "radial-gradient(ellipse 75% 75% at 52% 48%, #2a1838 0%, #101930 48%, #04050c 100%)",
     fragmentBody: `
 void main() {
-  vec2 res = max(u_res, vec2(1.0));
-  vec2 uv = gl_FragCoord.xy / res;
+  vec2 res = max(u_span_res, vec2(1.0));
+  vec2 uv = spanFragCoord().xy / res;
   float minRes = min(res.x, res.y);
-  vec2 p = (gl_FragCoord.xy - 0.5 * res) / minRes;
+  vec2 p = (spanFragCoord().xy - 0.5 * res) / minRes;
   float portrait = smoothstep(1.05, 0.75, res.x / res.y);
   float t = u_time;
 
@@ -324,10 +346,10 @@ float duneHeight(float x, float fi, float baseY, float portrait) {
 }
 
 void main() {
-  vec2 res = max(u_res, vec2(1.0));
-  vec2 uv = gl_FragCoord.xy / res;
+  vec2 res = max(u_span_res, vec2(1.0));
+  vec2 uv = spanFragCoord().xy / res;
   float minRes = min(res.x, res.y);
-  vec2 p = (gl_FragCoord.xy - 0.5 * res) / minRes;
+  vec2 p = (spanFragCoord().xy - 0.5 * res) / minRes;
   float portrait = smoothstep(1.05, 0.75, res.x / res.y);
   float t = u_time;
 
@@ -405,16 +427,16 @@ void main() {
       "linear-gradient(180deg, #050814 0%, #101933 44%, #1d4a66 52%, #070c18 66%, #03050c 100%)",
     fragmentBody: `
 void main() {
-  vec2 res = max(u_res, vec2(1.0));
-  vec2 uv = gl_FragCoord.xy / res;
+  vec2 res = max(u_span_res, vec2(1.0));
+  vec2 uv = spanFragCoord().xy / res;
   float minRes = min(res.x, res.y);
   float portrait = smoothstep(1.05, 0.75, res.x / res.y);
   float t = u_time;
 
   float horizonY = mix(0.47, 0.48, portrait);
   vec2 p = vec2(
-    (gl_FragCoord.x - 0.5 * res.x) / minRes,
-    (gl_FragCoord.y - horizonY * res.y) / minRes
+    (spanFragCoord().x - 0.5 * res.x) / minRes,
+    (spanFragCoord().y - horizonY * res.y) / minRes
   );
 
   // Deep obsidian-slate sky & dark ground base
@@ -564,7 +586,7 @@ function mountFallback(canvas: HTMLCanvasElement, gradient: string): SceneHandle
   };
 }
 
-export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
+export function mountScene(canvas: HTMLCanvasElement, id: string, span?: SpanView): SceneHandle {
   const scene = SCENE_MAP.get(id);
   if (!scene) {
     console.error(`[parallax-live] unknown scene id: "${id}"`);
@@ -582,13 +604,15 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
   let vao: WebGLVertexArrayObject | null = null;
   let uTimeLoc: WebGLUniformLocation | null = null;
   let uResLoc: WebGLUniformLocation | null = null;
+  let uOffsetLoc: WebGLUniformLocation | null = null;
 
   const initPipeline = (): boolean => {
     program = compileProgram(gl, VERTEX_SHADER, fragmentSrc);
     if (!program) return false;
     vao = gl.createVertexArray();
     uTimeLoc = gl.getUniformLocation(program, "u_time");
-    uResLoc = gl.getUniformLocation(program, "u_res");
+    uResLoc = gl.getUniformLocation(program, "u_span_res");
+    uOffsetLoc = gl.getUniformLocation(program, "u_span_offset");
     return true;
   };
 
@@ -633,8 +657,17 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
     gl.viewport(0, 0, w, h);
     gl.useProgram(program);
     if (vao) gl.bindVertexArray(vao);
+    let res = [w, h], offset = [0, 0];
+    if (span) {
+      // Drawing-buffer pixels per physical pixel; GL's y runs bottom-up, the OS's top-down.
+      const kx = w / span.monW, ky = h / span.monH;
+      res = [span.width * kx, span.height * ky];
+      offset = [span.x * kx, (span.height - (span.y + span.monH)) * ky];
+      elapsed = INITIAL_TIME_SEC + (Date.now() - span.epochMs) / 1000;
+    }
     if (uTimeLoc) gl.uniform1f(uTimeLoc, elapsed);
-    if (uResLoc) gl.uniform2f(uResLoc, w, h);
+    if (uResLoc) gl.uniform2f(uResLoc, res[0], res[1]);
+    if (uOffsetLoc) gl.uniform2f(uOffsetLoc, offset[0], offset[1]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (vao) gl.bindVertexArray(null);
   };
@@ -655,7 +688,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
       rafId = requestAnimationFrame(tick);
       return;
     }
-    if (lastDrawMs > 0) {
+    if (lastDrawMs > 0 && !span) {
       elapsed += Math.min((now - lastDrawMs) / 1000, 0.1);
     }
     lastDrawMs = now;
@@ -706,6 +739,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
     vao = null;
     uTimeLoc = null;
     uResLoc = null;
+    uOffsetLoc = null;
   };
 
   const onContextRestored = () => {
@@ -761,6 +795,7 @@ export function mountScene(canvas: HTMLCanvasElement, id: string): SceneHandle {
       program = null;
       uTimeLoc = null;
       uResLoc = null;
+      uOffsetLoc = null;
     },
   };
 }

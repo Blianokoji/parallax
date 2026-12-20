@@ -3,6 +3,7 @@
 A fast, small (Rust + Tauri 2) wallpaper engine for multi-monitor desks with mixed **portrait and landscape** screens.
 
 - **Sees your real layout.** Every display is drawn to scale in its actual arrangement, with its resolution, aspect ratio and orientation.
+- **Spans ultrawide setups.** Matching adjacent displays (two 1920×1080 panels as one 32:9 strip, say) can share one image, video or scene, while other displays keep their own.
 - **Suggests what fits.** The library (Wallhaven, your own files, built-in live scenes) is filtered to the selected screen's ratio and scored by how much of each image survives a fill-crop. Hatching shows exactly what would be cut.
 - **Static or live, per screen.** Images are set through the OS so they persist. Videos (MP4/WebM) and generative WebGL scenes run behind the desktop icons, and they recompose for portrait screens.
 - **Preview before you apply.** Click to preview on the map and in the inspector, then choose Fill / Fit / Stretch. Double-click or press Shift+Enter to apply.
@@ -37,5 +38,11 @@ npm run tauri build    # installer in src-tauri/target/release/bundle
 
 Wallpapers from [Wallhaven](https://wallhaven.cc) belong to their creators. Parallax only downloads SFW images from `w.wallhaven.cc`.
 
-## License
-MIT
+## License & contributing
+
+Parallax is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`). It is not an OSI-approved open-source license, so GitHub's sidebar shows "View license" rather than a license badge.
+
+- **Allowed:** reading the code, personal and other noncommercial use, forking, modifying, and sending pull requests.
+- **Not allowed:** any commercial use, including selling or reselling Parallax, rebranding it, or bundling it into a commercial product.
+
+Contributions are welcome. Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md): it covers setup and checks, and includes the contributor license grant that every pull request is submitted under.
