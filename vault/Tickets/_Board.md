@@ -17,3 +17,5 @@ tags: [tickets]
 | 11 | [[11 Reboot and poweroff persistence]] | #3 | #8 | Sol | Sonnet | 09 | done |
 | 12 | [[12 Current wallpaper and recent log]] | #4 | #9 | Sonnet | Sol | 10 | done |
 | 13 | [[13 Additional wallpaper sources]] | #5 | #10 | Sol | Sonnet | — | done |
+| 14 | [[14 Ultrawide multi-screen spanning]] | #11 | — | Opus | Neon | — | in-progress |
+| 15 | [[15 PolyForm Noncommercial license and CLA]] | #12 | — | Opus | Neon | — | in-progress |
