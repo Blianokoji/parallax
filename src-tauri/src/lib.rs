@@ -5,13 +5,15 @@ mod live;
 mod logging;
 mod media;
 mod monitors;
+mod span;
 mod suggest;
 
-use config::{Assignment, Fit, RecentEntry, Store};
+use config::{Assignment, Fit, RecentEntry, Restore, SpanAssignment, Store, TargetKind};
 use library::{Item, Kind, Page, Source};
 use media::Media;
 use tokio::io::AsyncWriteExt;
-use monitors::Monitor;
+use desktop::Rect;
+use monitors::{Monitor, SpanGroup};
 use tauri_plugin_dialog::DialogExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -48,19 +50,44 @@ fn get_monitors(app: AppHandle) -> CmdResult<Vec<Monitor>> {
     monitors::list(&app)
 }
 
+/// Compatible span groups for the current layout, largest first.
 #[tauri::command]
-async fn search_wallhaven(state: State<'_, AppState>, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
-    search_online(state, Source::Wallhaven, query, width, height, match_ratio, page).await
+fn get_spans(app: AppHandle) -> CmdResult<Vec<SpanGroup>> {
+    Ok(monitors::detect_spans(&monitors::list(&app)?))
 }
 
 #[tauri::command]
-async fn search_online(state: State<'_, AppState>, source: Source, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
+async fn search_wallhaven(state: State<'_, AppState>, query: String, width: u32, height: u32, match_ratio: bool, page: u32) -> CmdResult<Page> {
+    search_online(state, Source::Wallhaven, query, width, height, match_ratio, page, None).await
+}
+
+/// Fewer ranked results than this on a narrow first page retries with widened provider filters.
+const SPARSE_PAGE: usize = 6;
+
+/// `width`/`height` are the target's: a display or a span's union bounds. `broad` repeats a
+/// widened search for later pages (see [`Page::broad`]).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_online(state: State<'_, AppState>, source: Source, query: String, width: u32, height: u32, match_ratio: bool, page: u32, broad: Option<bool>) -> CmdResult<Page> {
+    let broad = broad.unwrap_or(false);
+    let mut results = ranked_page(&state, source, &query, (width, height), match_ratio, page, broad).await?;
+    let widenable = matches!(source, Source::Wallhaven | Source::Wikimedia);
+    if widenable && match_ratio && !broad && page <= 1 && results.items.len() < SPARSE_PAGE {
+        results = ranked_page(&state, source, &query, (width, height), match_ratio, page, true).await?;
+    }
+    Ok(results)
+}
+
+/// One provider page, allowlisted and ranked for the target by [`suggest::rank`]. Pagination
+/// stays the provider's, so a filtered page can still offer more. Wallhaven already filtered
+/// by its `ratios` hint, so it is only ranked.
+async fn ranked_page(state: &AppState, source: Source, query: &str, target: (u32, u32), match_ratio: bool, page: u32, broad: bool) -> CmdResult<Page> {
     let key = if matches!(source, Source::Pixabay) {
-        lock(&state).data.pixabay_api_key.clone()
+        lock(state).data.pixabay_api_key.clone()
     } else {
         None
     };
-    let url = source.url(&query, (width, height), match_ratio, page, key.as_deref())?;
+    let url = source.url(query, target, match_ratio, page, key.as_deref(), broad)?;
     let cached = if key.is_some() {
         let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
         cache.retain(|_, (fetched, _)| fetched.elapsed() < Duration::from_secs(24 * 60 * 60));
@@ -72,7 +99,7 @@ async fn search_online(state: State<'_, AppState>, source: Source, query: String
         Some(results) => results,
         None => {
             let results = fetch_page(&state.http, source, &url).await?;
-            let store = lock(&state);
+            let store = lock(state);
             if key.is_some() && store.data.pixabay_api_key == key {
                 let mut cache = state.pixabay_searches.lock().unwrap_or_else(|p| p.into_inner());
                 if cache.len() >= 32 {
@@ -85,20 +112,12 @@ async fn search_online(state: State<'_, AppState>, source: Source, query: String
             results
         }
     };
-    if !matches!(source, Source::Wallhaven) {
+    let wallhaven = matches!(source, Source::Wallhaven);
+    if !wallhaven {
         results.items.retain(|item| library::is_allowed_remote(&item.src));
-        if match_ratio && width > 0 && height > 0 {
-            let ratio = f64::from(width) / f64::from(height);
-            results.items.retain(|item| {
-                if item.width == 0 || item.height == 0 {
-                    return false;
-                }
-                let item_ratio = f64::from(item.width) / f64::from(item.height);
-                (item_ratio / ratio).ln().abs() < 0.12
-            });
-        }
     }
-    results.items = with_scores(results.items, width, height);
+    results.items = suggest::rank(results.items, target.0, target.1, match_ratio && !wallhaven);
+    results.broad = broad;
     Ok(results)
 }
 
@@ -197,16 +216,9 @@ fn thumb_dir(app: &AppHandle) -> CmdResult<PathBuf> {
 /// Rebuilds the media routes from the store, the only source of paths the loopback
 /// server may serve. Call after every change to the library, assignments, or history.
 fn sync_media(media: &Media, store: &Store) {
-    // History -> assigned -> library so library entries win any id clash.
-    media.sync(
-        store
-            .data
-            .recent
-            .iter()
-            .map(|r| &r.item)
-            .chain(store.data.assignments.values().map(|a| &a.item))
-            .chain(store.data.local.iter()),
-    );
+    // History -> assigned (individual, spanned, span fallbacks) -> library, so library
+    // entries win any id clash.
+    media.sync(store.data.items());
 }
 
 /// Deletes a generated poster once nothing in the library, assignments, or history references that poster path.
@@ -214,13 +226,7 @@ fn drop_orphan_poster(app: &AppHandle, store: &Store, item: &Item) {
     if item.thumb == item.src {
         return;
     }
-    let in_use = store
-        .data
-        .local
-        .iter()
-        .chain(store.data.assignments.values().map(|a| &a.item))
-        .chain(store.data.recent.iter().map(|r| &r.item))
-        .any(|i| i.thumb == item.thumb);
+    let in_use = store.data.items().any(|i| i.thumb == item.thumb);
     // Only files inside our own cache dir are ours to delete.
     if let (false, Ok(dir)) = (in_use, thumb_dir(app)) {
         if Path::new(&item.thumb).starts_with(dir) {
@@ -245,10 +251,7 @@ fn backfill_posters(app: &AppHandle) {
             continue; // no ffmpeg, or unreadable: keep the plain video fallback
         }
         let mut store = lock(&state);
-        let data = &mut store.data;
-        let assigned = data.assignments.values_mut().map(|a| &mut a.item);
-        let recent = data.recent.iter_mut().map(|r| &mut r.item);
-        for it in data.local.iter_mut().chain(assigned).chain(recent).filter(|i| i.kind == Kind::Video && i.src == src) {
+        for it in store.data.items_mut().filter(|i| i.kind == Kind::Video && i.src == src) {
             if it.width == 0 {
                 (it.width, it.height) = (width, height);
             }
@@ -286,7 +289,12 @@ fn get_assignments(state: State<'_, AppState>) -> BTreeMap<String, Assignment> {
     lock(&state).data.assignments.clone()
 }
 
-fn now_ms() -> u64 {
+#[tauri::command]
+fn get_span_assignments(state: State<'_, AppState>) -> BTreeMap<String, SpanAssignment> {
+    lock(&state).data.span_assignments.clone()
+}
+
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -457,8 +465,7 @@ fn authorize_in(data: &config::Config, item: &Item) -> CmdResult<Item> {
             let known = data
                 .local
                 .iter()
-                .chain(data.assignments.values().map(|a| &a.item))
-                .chain(data.recent.iter().map(|r| &r.item))
+                .chain(data.items())
                 .find(|i| i.origin == "local" && i.kind == item.kind && i.id == item.id)
                 .ok_or("That file isn't in your library. Import it first.")?;
             if !Path::new(&known.src).is_file() {
@@ -544,43 +551,73 @@ async fn apply(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
     let _operation = registry.operations.lock().await;
     let mon = find_monitor(&app, &monitor_id)?;
     apply_wallpaper(&app, &mon, &item, fit, resolved).await?;
-    let mut store = lock(&state);
-    let applied_at = now_ms();
-    let prev = store.data.assignments.insert(monitor_id.clone(), Assignment { item: item.clone(), fit, applied_at });
-    config::record_recent(
-        &mut store.data.recent,
-        RecentEntry { item, monitor_id, monitor_name: mon.name.clone(), fit, applied_at },
-        config::RECENT_CAP,
-    );
-    if let Some(prev) = prev {
-        drop_orphan_poster(&app, &store, &prev.item);
-    }
-    sync_media(&media, &store);
-    // Save the wallpaper before attempting optional OS login registration.
-    store.save()?;
+    let restores = {
+        let mut store = lock(&state);
+        let previous = store.data.clone();
+        // Single ownership: a spanned member taking its own wallpaper dissolves the span.
+        let restores = match config::owning_span(&store.data.span_assignments, &monitor_id).map(str::to_owned) {
+            Some(span) => config::dissolve_span(&mut store.data, &span, Some(&monitor_id)),
+            None => Vec::new(),
+        };
+        let applied_at = now_ms();
+        store.data.assignments.insert(monitor_id.clone(), Assignment { item: item.clone(), fit, applied_at });
+        let entry = RecentEntry { item, monitor_id: monitor_id.clone(), monitor_name: mon.name.clone(), fit, applied_at, target_kind: Some(TargetKind::Monitor), target_id: Some(monitor_id) };
+        config::record_recent(&mut store.data.recent, entry, config::RECENT_CAP);
+        sync_media(&media, &store);
+        if let Err(e) = store.save() {
+            store.data = previous;
+            sync_media(&media, &store);
+            return Err(e);
+        }
+        drop_orphan_posters(&app, &store, &previous);
+        restores
+    };
+    apply_restores(&app, restores).await;
+    cleanup_slices(&app).await;
+    announce_applied(&app);
+    enable_autostart_once(&app)
+}
+
+fn announce_applied(app: &AppHandle) {
     let _ = app.emit("assignments-changed", ());
     let _ = app.emit("recent-changed", ());
     let _ = app.emit(WALLPAPER_CHANGED, ());
-    if !store.data.autostart_initialized {
-        match change_autostart(&app, true) {
-            Ok(()) => {
-                store.data.autostart_initialized = true;
-                let result = store.save();
-                drop(store);
-                logging::log("Enabled start on login on first wallpaper apply");
-                sync_autostart_controls(&app);
-                result?;
-            }
-            Err(e) => logging::log(&format!("Enable start on login: {e}")),
+}
+
+/// Turns on start-on-login the first time a wallpaper is applied, after it is saved.
+fn enable_autostart_once(app: &AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let mut store = lock(&state);
+    if store.data.autostart_initialized {
+        return Ok(());
+    }
+    match change_autostart(app, true) {
+        Ok(()) => {
+            store.data.autostart_initialized = true;
+            let result = store.save();
+            drop(store);
+            logging::log("Enabled start on login on first wallpaper apply");
+            sync_autostart_controls(app);
+            result
+        }
+        Err(e) => {
+            logging::log(&format!("Enable start on login: {e}"));
+            Ok(())
         }
     }
-    Ok(())
+}
+
+/// Posters of items `previous` held that nothing references any more.
+fn drop_orphan_posters(app: &AppHandle, store: &Store, previous: &config::Config) {
+    for item in previous.items() {
+        drop_orphan_poster(app, store, item);
+    }
 }
 
 async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, resolved: Option<PathBuf>) -> CmdResult<()> {
     match (item.kind, resolved) {
         (Kind::Image, Some(path)) => {
-            let rect = live::rect_of(mon);
+            let rect = monitors::rect_of(mon);
             tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path))
                 .await.map_err(|e| e.to_string())??;
             live::close(app, &mon.id);
@@ -600,6 +637,10 @@ async fn apply_wallpaper(app: &AppHandle, mon: &Monitor, item: &Item, fit: Fit, 
 async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, monitor_id: String) -> CmdResult<()> {
     let registry = app.state::<live::LiveWindows>();
     let _operation = registry.operations.lock().await;
+    let span = config::owning_span(&lock(&state).data.span_assignments, &monitor_id).map(str::to_owned);
+    if let Some(span) = span {
+        return split_locked(&app, &media, &span).await;
+    }
     live::close(&app, &monitor_id);
     let mut store = lock(&state);
     let removed = store.data.assignments.remove(&monitor_id);
@@ -612,6 +653,323 @@ async fn clear(app: AppHandle, state: State<'_, AppState>, media: State<'_, Medi
     let _ = app.emit("assignments-changed", ());
     let _ = app.emit(WALLPAPER_CHANGED, ());
     Ok(())
+}
+
+fn slices_dir(app: &AppHandle) -> CmdResult<PathBuf> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("slices"))
+}
+
+/// Members of `group` in its physical order.
+fn members_of(group: &SpanGroup, monitors: &[Monitor]) -> CmdResult<Vec<Monitor>> {
+    group.monitor_ids.iter().map(|id| monitors.iter().find(|m| &m.id == id).cloned().ok_or_else(|| "A spanned display is no longer connected.".to_string())).collect()
+}
+
+/// Shows `item` across `group`. Images are sliced per member and set in one pass (rolled
+/// back on failure); videos and scenes open one cropped live window per member as a batch.
+/// Returns the slice generation of a static span. Hold the operations lock.
+async fn show_span(app: &AppHandle, group: &SpanGroup, members: &[Monitor], item: &Item, fit: Fit, resolved: Option<PathBuf>) -> CmdResult<Option<String>> {
+    let union = group.bounds;
+    match (item.kind, resolved) {
+        (Kind::Image, Some(path)) => {
+            let dir = slices_dir(app)?;
+            let rects: Vec<Rect> = members.iter().map(monitors::rect_of).collect();
+            let (generation, tiles) = {
+                let (dir, rects) = (dir.clone(), rects.clone());
+                tauri::async_runtime::spawn_blocking(move || span::stage(&path, &dir, union, &rects, fit)).await.map_err(|e| e.to_string())??
+            };
+            let pairs: Vec<(Rect, PathBuf)> = rects.into_iter().zip(tiles).collect();
+            let applied = tauri::async_runtime::spawn_blocking(move || desktop::set_tiles(&pairs)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            if let Err(e) = applied {
+                // Rolled back: nothing references this generation.
+                let _ = std::fs::remove_dir_all(dir.join(&generation));
+                return Err(e);
+            }
+            for m in members {
+                live::close(app, &m.id);
+            }
+            Ok(Some(generation))
+        }
+        (Kind::Video | Kind::Scene, resolved) => {
+            let mut shown = item.clone();
+            if let Some(path) = resolved {
+                shown.src = path.to_string_lossy().into_owned();
+            }
+            let places: Vec<(Monitor, live::SpanPlace)> = members
+                .iter()
+                .map(|m| (m.clone(), live::SpanPlace { x: i64::from(m.x) - i64::from(union.x), y: i64::from(m.y) - i64::from(union.y), width: union.width, height: union.height }))
+                .collect();
+            live::open_span(app, &places, &shown, fit, now_ms()).await?;
+            Ok(None)
+        }
+        _ => Err("Invalid wallpaper media.".into()),
+    }
+}
+
+/// Each member's current OS wallpaper path, recorded as a fallback for when the span dissolves.
+async fn system_wallpapers(members: &[Monitor]) -> BTreeMap<String, String> {
+    let current = tauri::async_runtime::spawn_blocking(desktop::current_wallpapers).await.unwrap_or_default();
+    let rects: Vec<Rect> = current.iter().map(|(r, _)| *r).collect();
+    members
+        .iter()
+        .filter_map(|m| desktop::best_match(&monitors::rect_of(m), &rects).map(|i| (m.id.clone(), current[i].1.clone())))
+        .collect()
+}
+
+/// Gives dissolved members their fallback back. Failures are logged: the span is already gone.
+async fn apply_restores(app: &AppHandle, restores: Vec<Restore>) {
+    if restores.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let monitors = monitors::list(app).unwrap_or_default();
+    for restore in restores {
+        let id = restore.monitor_id().to_owned();
+        let Some(mon) = monitors.iter().find(|m| m.id == id) else {
+            live::close(app, &id);
+            continue;
+        };
+        let result = match restore {
+            Restore::Assignment(_, a) => match resolve_media(app, &state.http, &a.item).await {
+                Ok(resolved) => apply_wallpaper(app, mon, &a.item, a.fit, resolved).await,
+                Err(e) => Err(e),
+            },
+            Restore::System(_, path) => {
+                live::close(app, &id);
+                let rect = monitors::rect_of(mon);
+                let path = PathBuf::from(path);
+                if path.is_file() {
+                    tauri::async_runtime::spawn_blocking(move || desktop::set_static_wallpaper(rect, &path)).await.map_err(|e| e.to_string()).and_then(|r| r)
+                } else {
+                    Ok(())
+                }
+            }
+            Restore::Nothing(_) => {
+                live::close(app, &id);
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            logging::log(&format!("Restore {} after span change: {e}", mon.name));
+        }
+    }
+}
+
+/// Deletes slice generations that no active span owns and Windows no longer shows.
+/// Hold the operations lock, so no generation is mid-staging.
+async fn cleanup_slices(app: &AppHandle) {
+    let Ok(dir) = slices_dir(app) else { return };
+    let mut keep: BTreeSet<String> = lock(&app.state::<AppState>()).data.span_assignments.values().filter_map(|s| s.generation.clone()).collect();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        keep.extend(desktop::current_wallpapers().iter().filter_map(|(_, path)| span::generation_of(path, &dir)));
+        span::cleanup(&dir, &keep);
+    })
+    .await;
+}
+
+#[tauri::command]
+async fn apply_span(app: AppHandle, state: State<'_, AppState>, media: State<'_, Media>, span_id: String, item: Item, fit: Fit) -> CmdResult<()> {
+    let item = authorize_in(&lock(&state).data, &item)?;
+    let resolved = resolve_media(&app, &state.http, &item).await?;
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
+    // Membership and geometry come from the current layout, never from the webview.
+    let monitors = monitors::list(&app)?;
+    let group = monitors::detect_spans(&monitors).into_iter().find(|g| g.id == span_id).ok_or("Those displays can't be spanned any more. Re-detect displays and try again.")?;
+    let members = members_of(&group, &monitors)?;
+    let system = system_wallpapers(&members).await;
+    let previous = lock(&state).data.clone();
+    let generation = show_span(&app, &group, &members, &item, fit, resolved).await?;
+    let restores = {
+        let mut store = lock(&state);
+        let applied_at = now_ms();
+        let span = SpanAssignment {
+            item: item.clone(),
+            fit,
+            applied_at,
+            monitor_ids: group.monitor_ids.clone(),
+            axis: group.axis,
+            bounds: group.bounds,
+            rects: members.iter().map(monitors::rect_of).collect(),
+            generation,
+            fallbacks: BTreeMap::new(),
+            system_wallpapers: BTreeMap::new(),
+            suspended: false,
+        };
+        let restores = config::take_span(&mut store.data, span, &system);
+        let entry = RecentEntry { item, monitor_id: group.id.clone(), monitor_name: group.label.clone(), fit, applied_at, target_kind: Some(TargetKind::Span), target_id: Some(group.id.clone()) };
+        config::record_recent(&mut store.data.recent, entry, config::RECENT_CAP);
+        sync_media(&media, &store);
+        match store.save() {
+            Ok(()) => {
+                drop_orphan_posters(&app, &store, &previous);
+                Ok(restores)
+            }
+            Err(e) => {
+                store.data = previous.clone();
+                sync_media(&media, &store);
+                Err(e)
+            }
+        }
+    };
+    let restores = match restores {
+        Ok(restores) => restores,
+        Err(e) => {
+            rollback_members(&app, &previous, &members, &system).await;
+            cleanup_slices(&app).await;
+            return Err(e);
+        }
+    };
+    apply_restores(&app, restores).await;
+    cleanup_slices(&app).await;
+    announce_applied(&app);
+    enable_autostart_once(&app)
+}
+
+/// Puts back what `previous` showed on `members` after a span apply could not be saved.
+async fn rollback_members(app: &AppHandle, previous: &config::Config, members: &[Monitor], system: &BTreeMap<String, String>) {
+    let mut restores = Vec::new();
+    let mut spans = BTreeSet::new();
+    for m in members {
+        if let Some(a) = previous.assignments.get(&m.id) {
+            restores.push(Restore::Assignment(m.id.clone(), a.clone()));
+        } else if let Some(span) = config::owning_span(&previous.span_assignments, &m.id) {
+            spans.insert(span.to_owned());
+        } else if let Some(path) = system.get(&m.id) {
+            restores.push(Restore::System(m.id.clone(), path.clone()));
+        } else {
+            restores.push(Restore::Nothing(m.id.clone()));
+        }
+    }
+    apply_restores(app, restores).await;
+    let monitors = monitors::list(app).unwrap_or_default();
+    for id in spans {
+        if let Err(e) = reshow_span(app, &previous.span_assignments[&id], &monitors).await {
+            logging::log(&format!("Roll back span {id}: {e}"));
+        }
+    }
+}
+
+/// Shows a stored span on the current layout. Returns its group and new slice generation.
+async fn reshow_span(app: &AppHandle, span: &SpanAssignment, monitors: &[Monitor]) -> CmdResult<(SpanGroup, Option<String>)> {
+    let id = config::span_id(&span.monitor_ids);
+    let group = monitors::detect_spans(monitors).into_iter().find(|g| g.id == id).ok_or("The span's displays are disconnected or no longer compatible.")?;
+    let members = members_of(&group, monitors)?;
+    let resolved = resolve_media(app, &app.state::<AppState>().http, &span.item).await?;
+    let generation = show_span(app, &group, &members, &span.item, span.fit, resolved).await?;
+    Ok((group, generation))
+}
+
+#[tauri::command]
+async fn split_span(app: AppHandle, media: State<'_, Media>, span_id: String) -> CmdResult<()> {
+    let registry = app.state::<live::LiveWindows>();
+    let _operation = registry.operations.lock().await;
+    split_locked(&app, &media, &span_id).await
+}
+
+/// Dissolves a span: its live windows close together and members get their fallbacks back.
+async fn split_locked(app: &AppHandle, media: &Media, span_id: &str) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let (members, restores) = {
+        let mut store = lock(&state);
+        let previous = store.data.clone();
+        let members = store.data.span_assignments.get(span_id).ok_or("That span is no longer active.")?.monitor_ids.clone();
+        let restores = config::dissolve_span(&mut store.data, span_id, None);
+        sync_media(media, &store);
+        if let Err(e) = store.save() {
+            store.data = previous;
+            sync_media(media, &store);
+            return Err(e);
+        }
+        drop_orphan_posters(app, &store, &previous);
+        (members, restores)
+    };
+    for m in &members {
+        live::close(app, m);
+    }
+    apply_restores(app, restores).await;
+    cleanup_slices(app).await;
+    let _ = app.emit("assignments-changed", ());
+    let _ = app.emit(WALLPAPER_CHANGED, ());
+    Ok(())
+}
+
+/// Re-checks every span against the layout: compatible spans are shown (or rebuilt when
+/// their geometry shifted), the rest are suspended and kept. With `only_changed`, spans
+/// already showing this geometry are left alone; `done` collects spans shown so far.
+/// Returns whether every span is shown or suspended. Hold the operations lock.
+async fn reconcile_spans(app: &AppHandle, monitors: &[Monitor], only_changed: bool, done: &mut BTreeSet<String>) -> bool {
+    let state = app.state::<AppState>();
+    let spans = lock(&state).data.span_assignments.clone();
+    let groups = monitors::detect_spans(monitors);
+    let mut settled = true;
+    let mut changed = false;
+    for (id, span) in spans {
+        let rects: Option<Vec<Rect>> = groups.iter().find(|g| g.id == id).and_then(|g| members_of(g, monitors).ok()).map(|ms| ms.iter().map(monitors::rect_of).collect());
+        match config::check_span(&span, rects.as_deref(), only_changed) {
+            config::SpanCheck::Suspend => {
+                if !span.suspended {
+                    logging::log(&format!("Suspended span {id}: a display is disconnected or changed"));
+                    if let Some(s) = lock(&state).data.span_assignments.get_mut(&id) {
+                        s.suspended = true;
+                    }
+                    changed = true;
+                }
+                done.remove(&id);
+                continue;
+            }
+            config::SpanCheck::Keep => continue,
+            config::SpanCheck::Show if done.contains(&id) => continue,
+            config::SpanCheck::Show => {}
+        }
+        let rects = rects.unwrap_or_default();
+        match reshow_span(app, &span, monitors).await {
+            Ok((group, generation)) => {
+                if let Some(s) = lock(&state).data.span_assignments.get_mut(&id) {
+                    (s.suspended, s.bounds, s.rects, s.monitor_ids, s.axis) = (false, group.bounds, rects, group.monitor_ids, group.axis);
+                    if generation.is_some() {
+                        s.generation = generation;
+                    }
+                }
+                logging::log(&format!("Showing span {}", group.label));
+                done.insert(id);
+                changed = true;
+            }
+            Err(e) => {
+                logging::log(&format!("Restore span {id}: {e}"));
+                settled = false;
+            }
+        }
+    }
+    if changed {
+        if let Err(e) = lock(&state).save() {
+            logging::log(&format!("Save span state: {e}"));
+        }
+        cleanup_slices(app).await;
+        let _ = app.emit("assignments-changed", ());
+        let _ = app.emit(WALLPAPER_CHANGED, ());
+    }
+    settled
+}
+
+/// Hot-plug, rotation and rearrangement: re-checks spans whenever the layout changes.
+async fn watch_topology(app: AppHandle) {
+    let mut last: Option<Vec<(String, Rect)>> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if lock(&app.state::<AppState>()).data.span_assignments.is_empty() {
+            last = None;
+            continue;
+        }
+        let Ok(monitors) = monitors::list(&app) else { continue };
+        let layout: Vec<(String, Rect)> = monitors.iter().map(|m| (m.id.clone(), monitors::rect_of(m))).collect();
+        let changed = last.as_ref().is_some_and(|l| *l != layout);
+        last = Some(layout);
+        if changed {
+            let registry = app.state::<live::LiveWindows>();
+            let _operation = registry.operations.lock().await;
+            reconcile_spans(&app, &monitors, true, &mut BTreeSet::new()).await;
+        }
+    }
 }
 
 fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
@@ -632,13 +990,18 @@ fn migrate_assignments(store: &mut Store, monitors: &[Monitor]) -> bool {
 async fn restore_wallpapers(app: &AppHandle) {
     let state = app.state::<AppState>();
     let registry = app.state::<live::LiveWindows>();
-    if lock(&state).data.assignments.is_empty() {
+    let nothing_saved = {
+        let store = lock(&state);
+        store.data.assignments.is_empty() && store.data.span_assignments.is_empty()
+    };
+    if nothing_saved {
         return;
     }
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut delay = Duration::from_millis(500);
     let mut restored = BTreeSet::new();
+    let mut spans_shown = BTreeSet::new();
     let mut announced = 0;
     logging::log("Restoring saved wallpapers");
     loop {
@@ -680,7 +1043,8 @@ async fn restore_wallpapers(app: &AppHandle) {
                         announced = restored.len();
                         let _ = app.emit(WALLPAPER_CHANGED, ());
                     }
-                    if assignments.keys().all(|id| restored.contains(id)) {
+                    let spans_settled = reconcile_spans(app, &monitors, false, &mut spans_shown).await;
+                    if spans_settled && assignments.keys().all(|id| restored.contains(id)) {
                         return;
                     }
                 }
@@ -792,9 +1156,7 @@ pub fn run() {
                     Err(e) => logging::log(&format!("Enumerate displays at startup: {e}")),
                 }
             }
-            let assigned = store.data.assignments.values().map(|a| &a.item);
-            let recent = store.data.recent.iter().map(|r| &r.item);
-            for item in store.data.local.iter().chain(assigned).chain(recent).filter(|i| i.kind != Kind::Scene && i.origin == "local") {
+            for item in store.data.items().filter(|i| i.kind != Kind::Scene && i.origin == "local") {
                 let _ = app.asset_protocol_scope().allow_file(&item.src);
             }
             let media = Media::start()?;
@@ -817,7 +1179,10 @@ pub fn run() {
                 show_main(app.handle());
             }
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { restore_wallpapers(&handle).await });
+            tauri::async_runtime::spawn(async move {
+                restore_wallpapers(&handle).await;
+                watch_topology(handle).await;
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || backfill_posters(&handle));
             Ok(())
@@ -827,7 +1192,7 @@ pub fn run() {
                 live::on_destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_recent, remove_recent, clear_recent, get_autostart, set_autostart, desktop_status, apply, clear])
+        .invoke_handler(tauri::generate_handler![get_monitors, search_wallhaven, search_online, get_pixabay_key, set_pixabay_key, get_local, import_files, remove_local, get_media_base, get_assignments, get_span_assignments, get_spans, get_recent, remove_recent, clear_recent, get_autostart, set_autostart, desktop_status, apply, apply_span, split_span, clear])
         .build(tauri::generate_context!())
         .expect("error while building Parallax")
         .run(|_app, event| {

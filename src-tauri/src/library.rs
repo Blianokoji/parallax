@@ -56,12 +56,17 @@ struct WhThumbs {
 pub struct Page {
     pub items: Vec<Item>,
     pub last_page: u32,
+    /// Fetched with widened provider filters because the narrow query was sparse;
+    /// later pages of the same search must ask for the same.
+    #[serde(default)]
+    pub broad: bool,
 }
 
 pub fn parse_wallhaven(json: &str) -> Result<Page, String> {
     let r: WhResponse =
         serde_json::from_str(json).map_err(|e| format!("Unexpected Wallhaven response: {e}"))?;
     Ok(Page {
+        broad: false,
         last_page: r.meta.map_or(1, |m| m.last_page),
         items: r
             .data
@@ -92,7 +97,35 @@ fn capitalize(s: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn wallhaven_url(query: &str, ratio: Option<&str>, page: u32) -> String {
+/// Targets at least this wide (w/h, or h/w for tall ones) count as ultrawide.
+const ULTRAWIDE: f64 = 2.1;
+
+fn is_ultrawide(width: u32, height: u32) -> bool {
+    let (long, short) = (width.max(height), width.min(height).max(1));
+    f64::from(long) >= ULTRAWIDE * f64::from(short)
+}
+
+/// Wallhaven `ratios` hint: tiered buckets for ultrawide landscape targets, else the nearest ratio.
+pub fn wallhaven_ratios(width: u32, height: u32) -> &'static str {
+    let r = f64::from(width) / f64::from(height.max(1));
+    if r >= 4.35 {
+        "48x9,32x9"
+    } else if r >= 2.88 {
+        "32x9,32x10,21x9"
+    } else if r >= ULTRAWIDE {
+        "21x9"
+    } else {
+        crate::monitors::nearest_ratio(width, height).1
+    }
+}
+
+/// Wallhaven `atleast`: an 80% resolution floor. Never combined with `resolutions`.
+pub fn wallhaven_atleast(width: u32, height: u32) -> String {
+    let floor = |v: u32| (u64::from(v) * 4).div_ceil(5);
+    format!("{}x{}", floor(width), floor(height))
+}
+
+pub fn wallhaven_url(query: &str, ratio: Option<&str>, atleast: Option<&str>, page: u32) -> String {
     let mut u = url::Url::parse("https://wallhaven.cc/api/v1/search").expect("static url");
     {
         let mut q = u.query_pairs_mut();
@@ -110,11 +143,16 @@ pub fn wallhaven_url(query: &str, ratio: Option<&str>, page: u32) -> String {
         if let Some(r) = ratio {
             q.append_pair("ratios", r);
         }
+        if let Some(a) = atleast {
+            q.append_pair("atleast", a);
+        }
     }
     u.into()
 }
 
 const PAGE_SIZE: u32 = 24;
+/// Cleveland Art returns many objects without usable dimensions: fetch a larger batch to rank.
+const CMA_PAGE_SIZE: u32 = 100;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,14 +180,17 @@ impl Source {
         match_ratio: bool,
         page: u32,
         key: Option<&str>,
+        broad: bool,
     ) -> Result<String, String> {
         let query = query.trim();
         let (width, height) = screen;
         let offset = (u64::from(page.max(1)) - 1) * u64::from(PAGE_SIZE);
+        let wide = is_ultrawide(width, height);
         let endpoint = match self {
             Self::Wallhaven => {
-                let ratio = match_ratio.then(|| crate::monitors::nearest_ratio(width, height).1);
-                return Ok(wallhaven_url(query, ratio, page));
+                let ratio = match_ratio.then(|| wallhaven_ratios(width, height));
+                let atleast = (match_ratio && !broad && width > 0 && height > 0).then(|| wallhaven_atleast(width, height));
+                return Ok(wallhaven_url(query, ratio, atleast.as_deref(), page));
             }
             Self::Wikimedia => "https://commons.wikimedia.org/w/api.php",
             Self::Cma => "https://openaccess-api.clevelandart.org/api/artworks/",
@@ -160,10 +201,17 @@ impl Source {
             let mut params = url.query_pairs_mut();
             match self {
                 Self::Wikimedia => {
-                    let search = if query.is_empty() {
-                        r#"incategory:"Featured_pictures_on_Wikimedia_Commons""#
-                    } else {
-                        query
+                    let search = match (query.is_empty(), wide) {
+                        (false, _) => query,
+                        (true, true) => "panorama",
+                        (true, false) => r#"incategory:"Featured_pictures_on_Wikimedia_Commons""#,
+                    };
+                    // `>=`: a strict `>1080` dropped exactly-1080-tall 3840x1080 and 2560x1080 files.
+                    let size = match (wide, broad) {
+                        (true, false) => "filew:>=2560 fileh:>=1080",
+                        (true, true) => "filew:>=1920 fileh:>=720",
+                        (false, false) => "filew:>=1080 fileh:>=1080",
+                        (false, true) => "filew:>=1080 fileh:>=720",
                     };
                     params.extend_pairs([
                         ("action", "query"),
@@ -177,7 +225,7 @@ impl Source {
                         ("iiurlwidth", "600"),
                         (
                             "gsrsearch",
-                            &format!("{search} filemime:image/jpeg filew:>1080 fileh:>1080"),
+                            &format!("{search} filemime:image/jpeg {size}"),
                         ),
                     ]);
                 }
@@ -185,8 +233,8 @@ impl Source {
                     params.extend_pairs([
                         ("cc0", "1"),
                         ("has_image", "1"),
-                        ("limit", &PAGE_SIZE.to_string()),
-                        ("skip", &offset.to_string()),
+                        ("limit", &CMA_PAGE_SIZE.to_string()),
+                        ("skip", &((u64::from(page.max(1)) - 1) * u64::from(CMA_PAGE_SIZE)).to_string()),
                     ]);
                     if !query.is_empty() {
                         params.append_pair("q", query);
@@ -202,6 +250,12 @@ impl Source {
                         ("page", &page.max(1).to_string()),
                     ]);
                     if match_ratio {
+                        // Ultrawide targets: 4K 16:9 clips cover-crop crisply, so cap the floor.
+                        let (min_width, min_height) = match (wide, width >= height) {
+                            (true, true) => (width.min(2560), height.min(1080)),
+                            (true, false) => (width.min(1080), height.min(2560)),
+                            (false, _) => (width, height),
+                        };
                         params.extend_pairs([
                             (
                                 "orientation",
@@ -211,8 +265,8 @@ impl Source {
                                     "horizontal"
                                 },
                             ),
-                            ("min_width", &width.to_string()),
-                            ("min_height", &height.to_string()),
+                            ("min_width", &min_width.to_string()),
+                            ("min_height", &min_height.to_string()),
                         ]);
                     }
                 }
@@ -320,7 +374,7 @@ pub fn parse_wikimedia(json: &str) -> Result<Page, String> {
     let last_page = response.continuation.map_or(1, |c| {
         u32::try_from(c.gsroffset / u64::from(PAGE_SIZE) + 1).unwrap_or(u32::MAX)
     });
-    Ok(Page { items, last_page })
+    Ok(Page { items, last_page, broad: false })
 }
 
 #[derive(Deserialize)]
@@ -424,7 +478,8 @@ pub fn parse_cma(json: &str) -> Result<Page, String> {
         .collect();
     Ok(Page {
         items,
-        last_page: response.info.total.div_ceil(PAGE_SIZE).max(1),
+        last_page: response.info.total.div_ceil(CMA_PAGE_SIZE).max(1),
+        broad: false,
     })
 }
 
@@ -463,12 +518,14 @@ pub fn parse_pixabay_videos(json: &str) -> Result<Page, String> {
         .hits
         .into_iter()
         .filter_map(|hit| {
+            // Best rendition first: it is downloaded and cached once per item id.
             let video = hit
                 .videos
                 .large
                 .into_iter()
                 .chain(hit.videos.medium)
-                .find(|variant| !variant.media.url.is_empty())?;
+                .filter(|variant| !variant.media.url.is_empty())
+                .max_by_key(|variant| u64::from(variant.media.width) * u64::from(variant.media.height))?;
             let thumb = video
                 .thumbnail
                 .filter(|url| !url.is_empty())
@@ -498,6 +555,7 @@ pub fn parse_pixabay_videos(json: &str) -> Result<Page, String> {
     Ok(Page {
         items,
         last_page: response.total_hits.div_ceil(PAGE_SIZE).max(1),
+        broad: false,
     })
 }
 
@@ -668,9 +726,55 @@ mod tests {
 
     #[test]
     fn builds_query() {
-        let u = wallhaven_url("  ", Some("9x16"), 2);
+        let u = wallhaven_url("  ", Some("9x16"), None, 2);
         assert!(u.contains("sorting=toplist") && u.contains("ratios=9x16") && u.contains("page=2"));
-        assert!(wallhaven_url("night city", None, 1).contains("q=night+city"));
+        assert!(wallhaven_url("night city", None, None, 1).contains("q=night+city"));
+    }
+
+    fn query(url: &str, key: &str) -> Option<String> {
+        url::Url::parse(url).unwrap().query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    }
+
+    #[test]
+    fn wallhaven_tiers_ratios_and_floors_resolution() {
+        assert_eq!(wallhaven_ratios(5760, 1080), "48x9,32x9");
+        assert_eq!(wallhaven_ratios(3840, 1080), "32x9,32x10,21x9");
+        assert_eq!(wallhaven_ratios(3840, 1200), "32x9,32x10,21x9");
+        assert_eq!(wallhaven_ratios(3440, 1440), "21x9");
+        assert_eq!(wallhaven_ratios(1920, 1080), "16x9");
+        let narrow = Source::Wallhaven.url("", (3840, 1080), true, 1, None, false).unwrap();
+        assert_eq!(query(&narrow, "ratios").as_deref(), Some("32x9,32x10,21x9"));
+        assert_eq!(query(&narrow, "atleast").as_deref(), Some("3072x864"));
+        assert_eq!(query(&narrow, "resolutions"), None);
+        let broad = Source::Wallhaven.url("", (3840, 1080), true, 1, None, true).unwrap();
+        assert_eq!(query(&broad, "atleast"), None);
+        let off = Source::Wallhaven.url("", (3840, 1080), false, 1, None, false).unwrap();
+        assert_eq!((query(&off, "ratios"), query(&off, "atleast")), (None, None));
+    }
+
+    #[test]
+    fn wikimedia_size_filters_include_1080_and_target_ultrawide() {
+        let search = |screen, q: &str, broad| query(&Source::Wikimedia.url(q, screen, true, 1, None, broad).unwrap(), "gsrsearch").unwrap();
+        let wide = search((3840, 1080), "", false);
+        assert!(wide.starts_with("panorama ") && wide.contains("filew:>=2560 fileh:>=1080"), "{wide}");
+        assert!(search((3840, 1080), "city", true).contains("filew:>=1920 fileh:>=720"));
+        let normal = search((1920, 1080), "", false);
+        assert!(normal.contains("Featured_pictures") && normal.contains("fileh:>=1080") && !normal.contains("fileh:>1080"), "{normal}");
+    }
+
+    #[test]
+    fn cma_fetches_large_batches() {
+        let url = Source::Cma.url("", (3840, 1080), true, 3, None, false).unwrap();
+        assert_eq!((query(&url, "limit").as_deref(), query(&url, "skip").as_deref()), (Some("100"), Some("200")));
+    }
+
+    #[test]
+    fn pixabay_caps_ultrawide_minimums() {
+        let wide = Source::Pixabay.url("sea", (5760, 1080), true, 1, Some("k"), false).unwrap();
+        assert_eq!((query(&wide, "min_width").as_deref(), query(&wide, "min_height").as_deref()), (Some("2560"), Some("1080")));
+        let normal = Source::Pixabay.url("sea", (2560, 1440), true, 1, Some("k"), false).unwrap();
+        assert_eq!((query(&normal, "min_width").as_deref(), query(&normal, "min_height").as_deref()), (Some("2560"), Some("1440")));
+        assert!(Source::Pixabay.url("sea", (2560, 1440), true, 1, None, false).is_err());
     }
 
     #[test]
@@ -701,7 +805,7 @@ mod tests {
     #[test]
     fn parses_cma_print_and_web_dimensions() {
         let page = parse_cma(r#"{
-          "info":{"total":25},
+          "info":{"total":125},
           "data":[
             {"id":10,"title":"Print","images":{
               "web":{"url":"https://openaccess-cdn.clevelandart.org/web.jpg","width":640,"height":480},

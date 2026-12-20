@@ -1,5 +1,5 @@
 //! OS desktop integration. Contract: vault/Spec.md#Seams.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Rectangle in physical pixels, virtual-screen coordinates (may be negative).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -38,6 +38,17 @@ use self::other as imp;
 /// Set a persistent static wallpaper on the monitor whose bounds equal `rect`.
 pub fn set_static_wallpaper(rect: Rect, path: &Path) -> Result<(), String> {
     imp::set_static_wallpaper(rect, path)
+}
+
+/// Set one tile per monitor (matched by rect) in one pass, keeping the system-wide Fill
+/// position. If any monitor fails, the ones already changed get their prior wallpaper back.
+pub fn set_tiles(tiles: &[(Rect, PathBuf)]) -> Result<(), String> {
+    imp::set_tiles(tiles)
+}
+
+/// Every monitor's current wallpaper path as the OS reports it.
+pub fn current_wallpapers() -> Vec<(Rect, String)> {
+    imp::current_wallpapers()
 }
 
 /// Re-parent `window` behind the desktop icons, covering `rect`. Call on the main thread.

@@ -3,7 +3,7 @@ name = "parallax"
 version = "0.2.0"
 description = "Multi-monitor static and live wallpaper engine"
 edition = "2021"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "parallax_lib"
@@ -24,6 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 imagesize = "0.13"
 url = "2"
 getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 
 # Desktop backend (matches the windows version tauri already uses).
 [target.'cfg(windows)'.dependencies]
